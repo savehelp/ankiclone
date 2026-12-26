@@ -148,6 +148,8 @@ export function validateBackup(data) {
       }
       if (c.dueAt !== null && c.dueAt !== undefined && (typeof c.dueAt !== 'number' || !Number.isFinite(c.dueAt))) {
         errors.push(`cards[${i}].dueAt must be null or a finite timestamp number.`);
+      } else if (c.status === 'learning' && (c.dueAt === null || c.dueAt === undefined)) {
+        errors.push(`cards[${i}] with status "learning" must have a numeric dueAt timestamp.`);
       }
       // Keep error list bounded on huge corrupt files
       if (errors.length >= 25) {
@@ -177,6 +179,13 @@ export function validateBackup(data) {
       }
       if (typeof r.cardId !== 'string' || typeof r.deckId !== 'string') {
         errors.push(`reviews[${i}] must have string cardId and deckId.`);
+      } else {
+        if (!deckIds.has(r.deckId)) {
+          errors.push(`reviews[${i}].deckId "${r.deckId}" does not match any deck.`);
+        }
+        if (!cardIds.has(r.cardId)) {
+          errors.push(`reviews[${i}].cardId "${r.cardId}" does not match any card.`);
+        }
       }
       if (typeof r.reviewedAt !== 'number' || !Number.isFinite(r.reviewedAt)) {
         errors.push(`reviews[${i}].reviewedAt must be a finite timestamp.`);

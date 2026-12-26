@@ -23,7 +23,9 @@ import { getBuildInfo, checkForAppUpdate } from '../updater.js';
 
 export async function renderSettingsView(container, ctx) {
   let settings = await getSettings();
+  if (ctx.isStale?.()) return;
   let counts = await getDatabaseCounts();
+  if (ctx.isStale?.()) return;
   let draftLabels = settings.intervals.map(formatDuration);
 
   function draw() {
@@ -258,8 +260,10 @@ export async function renderSettingsView(container, ctx) {
 
     // Preferences save
     container.querySelector('#save-prefs-btn').addEventListener('click', async () => {
-      const dailyNewLimit = Math.max(0, Math.trunc(Number(container.querySelector('#setting-new-limit').value) || 0));
-      const backupReminderDays = Math.max(0, Math.trunc(Number(container.querySelector('#setting-reminder-days').value) || 0));
+      const rawNewLimit = Number(container.querySelector('#setting-new-limit').value);
+      const dailyNewLimit = Number.isFinite(rawNewLimit) ? Math.max(0, Math.trunc(rawNewLimit)) : 20;
+      const rawReminder = Number(container.querySelector('#setting-reminder-days').value);
+      const backupReminderDays = Number.isFinite(rawReminder) ? Math.max(0, Math.trunc(rawReminder)) : 14;
       const theme = container.querySelector('#setting-theme').value;
       settings = { ...settings, dailyNewLimit, backupReminderDays, theme };
       await saveSettings(settings);

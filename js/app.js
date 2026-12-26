@@ -10,6 +10,7 @@ import { initAutoUpdater } from './updater.js';
 const mainEl = document.getElementById('app-main');
 const navTabs = document.querySelectorAll('.nav-tab');
 let cleanupCurrentView = null;
+let navToken = 0;
 
 function applyTheme(theme) {
   const root = document.documentElement;
@@ -21,6 +22,8 @@ function applyTheme(theme) {
 }
 
 async function navigate(view, params = {}) {
+  const myToken = ++navToken;
+
   if (typeof cleanupCurrentView === 'function') {
     cleanupCurrentView();
     cleanupCurrentView = null;
@@ -33,13 +36,22 @@ async function navigate(view, params = {}) {
 
   mainEl.classList.toggle('study-mode', view === 'study');
 
-  const ctx = { navigate, applyTheme };
+  const ctx = {
+    navigate,
+    applyTheme,
+    isStale: () => myToken !== navToken,
+  };
 
   try {
     if (view === 'decks') {
       await renderDecksView(mainEl, ctx);
     } else if (view === 'study') {
-      cleanupCurrentView = await renderStudyView(mainEl, ctx, params.deckId);
+      const cleanup = await renderStudyView(mainEl, ctx, params.deckId);
+      if (myToken !== navToken) {
+        if (typeof cleanup === 'function') cleanup();
+        return;
+      }
+      cleanupCurrentView = cleanup;
     } else if (view === 'cards') {
       await renderCardsView(mainEl, ctx, params.deckId);
     } else if (view === 'import') {
@@ -50,6 +62,7 @@ async function navigate(view, params = {}) {
       await renderDecksView(mainEl, ctx);
     }
   } catch (err) {
+    if (myToken !== navToken) return;
     console.error(err);
     showToast(`Error: ${err.message}`, 'error');
     mainEl.innerHTML = `<div class="banner banner-danger">Unexpected error: ${err.message}</div>`;

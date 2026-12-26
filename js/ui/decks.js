@@ -12,7 +12,7 @@ import {
 import {
   getDeckStats,
   summarizeTodayReviews,
-  estimateDeckTimeSpentByDeck,
+  estimateDeckPaceByDeck,
   estimateDeckTimeLeftMs,
   formatTimeLeft,
 } from '../scheduler.js';
@@ -27,8 +27,9 @@ export async function renderDecksView(container, ctx) {
     listAllCards(),
     listAllReviews(),
   ]);
+  if (ctx.isStale?.()) return;
   const todayStats = summarizeTodayReviews(allReviews, now);
-  const timeSpentByDeck = estimateDeckTimeSpentByDeck(allReviews);
+  const paceByDeck = estimateDeckPaceByDeck(allReviews);
   const cardsByDeck = new Map();
   for (const d of decks) cardsByDeck.set(d.id, []);
   for (const c of allCards) {
@@ -74,11 +75,13 @@ export async function renderDecksView(container, ctx) {
         const stats = getDeckStats(deckCards, deck, settings.dailyNewLimit, now);
         const readyCount = stats.due + stats.newAvailable;
         const reviewedCount = stats.learning;
+        const paceInfo = paceByDeck.get(deck.id);
         const timeLeftMs = estimateDeckTimeLeftMs({
           totalCards: stats.total,
           remainingNew: stats.newTotal,
           dueCount: stats.due,
-          totalTimeSpentMs: timeSpentByDeck.get(deck.id) || 0,
+          totalTimeSpentMs: paceInfo?.totalMs || 0,
+          timedCardCount: paceInfo?.reviewedCardCount || 0,
         });
         const timeLeftLabel = formatTimeLeft(timeLeftMs);
 
@@ -221,7 +224,9 @@ function openDeckModal(existingDeck, settings, onSaved) {
         if (!name) return;
         const description = box.querySelector('#deck-desc-input').value.trim();
         const rawLimit = box.querySelector('#deck-limit-input').value.trim();
-        const dailyNewLimit = rawLimit === '' ? null : Math.max(0, Math.trunc(Number(rawLimit)));
+        const parsedNum = Number(rawLimit);
+        const dailyNewLimit =
+          rawLimit === '' || !Number.isFinite(parsedNum) ? null : Math.max(0, Math.trunc(parsedNum));
         const reverseMode = box.querySelector('#deck-reverse-input').checked;
 
         if (isEdit) {

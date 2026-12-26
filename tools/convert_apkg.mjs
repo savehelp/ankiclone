@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_INTERVALS_MS, mapDaysToStage } from '../js/scheduler.js';
 import { buildBackupPayload, serializeTsv } from '../js/backup.js';
@@ -221,14 +222,14 @@ export function convertApkgBuffer(apkgBuffer, options = {}) {
       let status = 'new';
       let stage = 0;
       let dueAt = null;
-      if (mapIntervals && cardInfo && cardInfo.ivl > 0) {
+      if (mapIntervals && cardInfo && cardInfo.ivl !== 0) {
         stage = mapDaysToStage(cardInfo.ivl, intervals);
         status = 'learning';
         dueAt = now + intervals[stage];
       }
 
       cards.push({
-        id: `card_anki_${n.id}`,
+        id: `card_${crypto.randomUUID()}`,
         deckId,
         front,
         back,

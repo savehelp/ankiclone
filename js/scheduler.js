@@ -164,6 +164,15 @@ export function validateIntervals(intervals) {
     normalized.push(Math.round(raw));
   }
   normalized.sort((a, b) => a - b);
+  for (let i = 1; i < normalized.length; i++) {
+    if (normalized[i] === normalized[i - 1]) {
+      return {
+        ok: false,
+        error: 'Interval ladder cannot contain duplicate steps.',
+        intervals: [],
+      };
+    }
+  }
   return { ok: true, error: null, intervals: normalized };
 }
 
@@ -422,11 +431,12 @@ export const MAX_REVIEW_DURATION_MS = 120_000; // 2-minute cap per review so AFK
 export const DEFAULT_PACE_MS_PER_CARD = 8_000;
 
 /**
- * Estimate total active study time (ms) spent on each deck from its review history.
- * Uses explicit review.durationMs when present (capped at MAX_REVIEW_DURATION_MS),
- * and falls back to inter-review gaps (<= MAX_REVIEW_DURATION_MS) for legacy reviews.
+ * Estimate total active study time (ms) and unique timed card count per deck
+ * from review history. Uses explicit review.durationMs when present (capped at
+ * MAX_REVIEW_DURATION_MS), and falls back to inter-review gaps (<= MAX_REVIEW_DURATION_MS)
+ * for legacy reviews.
  */
-export function estimateDeckTimeSpentByDeck(reviews) {
+export function estimateDeckPaceByDeck(reviews) {
   const byDeck = new Map();
   if (!Array.isArray(reviews) || reviews.length === 0) return byDeck;
 
@@ -441,11 +451,13 @@ export function estimateDeckTimeSpentByDeck(reviews) {
   for (const [deckId, list] of grouped) {
     list.sort((a, b) => (a.reviewedAt ?? 0) - (b.reviewedAt ?? 0));
     let totalMs = 0;
+    const timedCards = new Set();
     let prevReviewedAt = null;
     for (let i = 0; i < list.length; i++) {
       const r = list[i];
+      let added = 0;
       if (typeof r.durationMs === 'number' && Number.isFinite(r.durationMs) && r.durationMs > 0) {
-        totalMs += Math.min(r.durationMs, MAX_REVIEW_DURATION_MS);
+        added = Math.min(r.durationMs, MAX_REVIEW_DURATION_MS);
       } else if (
         prevReviewedAt !== null &&
         typeof r.reviewedAt === 'number' &&
@@ -453,37 +465,64 @@ export function estimateDeckTimeSpentByDeck(reviews) {
       ) {
         const gap = r.reviewedAt - prevReviewedAt;
         if (gap > 0 && gap <= MAX_REVIEW_DURATION_MS) {
-          totalMs += gap;
+          added = gap;
         }
+      }
+      if (added > 0) {
+        totalMs += added;
+        if (r.cardId) timedCards.add(r.cardId);
       }
       if (typeof r.reviewedAt === 'number' && Number.isFinite(r.reviewedAt)) {
         prevReviewedAt = r.reviewedAt;
       }
     }
-    byDeck.set(deckId, totalMs);
+    byDeck.set(deckId, { totalMs, reviewedCardCount: timedCards.size });
   }
 
   return byDeck;
 }
 
 /**
- * Estimate time left (ms) to finish a deck using average pace:
- * (totalTimeSpent / seenCount) * remainingNew (equivalently pace * totalCards - totalTimeSpent).
+ * Estimate total active study time (ms) spent on each deck from its review history.
  */
-export function estimateDeckTimeLeftMs({ totalCards, remainingNew, dueCount, totalTimeSpentMs }) {
+export function estimateDeckTimeSpentByDeck(reviews) {
+  const result = new Map();
+  for (const [deckId, info] of estimateDeckPaceByDeck(reviews)) {
+    result.set(deckId, info.totalMs);
+  }
+  return result;
+}
+
+/**
+ * Estimate time left (ms) to finish a deck using average pace.
+ * Prefers timedCardCount (unique cards with recorded review time in AnkiClone)
+ * so pre-mapped Anki cards with 0 review time do not skew the pace downward.
+ */
+export function estimateDeckTimeLeftMs({
+  totalCards,
+  remainingNew,
+  dueCount,
+  totalTimeSpentMs,
+  timedCardCount = null,
+}) {
   const total = Math.max(0, Number(totalCards) || 0);
   const remaining = Math.max(0, Number(remainingNew) || 0);
   const due = Math.max(0, Number(dueCount) || 0);
   const spent = Math.max(0, Number(totalTimeSpentMs) || 0);
   const seenCount = Math.max(0, total - remaining);
+  const paceDenominator =
+    typeof timedCardCount === 'number' && timedCardCount > 0 ? timedCardCount : seenCount;
 
   if (remaining > 0) {
-    const pace = seenCount > 0 && spent > 0 ? spent / seenCount : DEFAULT_PACE_MS_PER_CARD;
+    const pace = paceDenominator > 0 && spent > 0 ? spent / paceDenominator : DEFAULT_PACE_MS_PER_CARD;
     return pace * remaining;
   }
 
   if (due > 0) {
-    const pace = seenCount > 0 && spent > 0 ? Math.min(spent / seenCount, 30_000) : DEFAULT_PACE_MS_PER_CARD;
+    const pace =
+      paceDenominator > 0 && spent > 0
+        ? Math.min(spent / paceDenominator, 30_000)
+        : DEFAULT_PACE_MS_PER_CARD;
     return pace * due;
   }
 

@@ -70,12 +70,35 @@ export function createStudySession({
   let cards = initialCards;
   let activeCardId = null;
   let activeCardIsEarly = false;
-  let cardShownAt = null;
+  let elapsedActiveMs = 0;
+  let activeTimerStart = null;
   let revealed = false;
   let isSubmitting = false;
   let extraNewAllowed = 0;
   let lastAction = null;
   let sessionCount = 0;
+
+  function startCardTimer(now = nowFn()) {
+    elapsedActiveMs = 0;
+    activeTimerStart = now;
+  }
+
+  function pauseTimer() {
+    if (activeTimerStart === null) return;
+    elapsedActiveMs += Math.max(0, nowFn() - activeTimerStart);
+    activeTimerStart = null;
+  }
+
+  function resumeTimer() {
+    if (activeCardId === null || activeTimerStart !== null) return;
+    activeTimerStart = nowFn();
+  }
+
+  function getActiveDurationMs(now = nowFn()) {
+    if (activeCardId === null) return null;
+    const running = activeTimerStart !== null ? Math.max(0, now - activeTimerStart) : 0;
+    return Math.max(500, Math.min(elapsedActiveMs + running, MAX_REVIEW_DURATION_MS));
+  }
 
   function findCardById(cardId) {
     if (cardId === null || cardId === undefined) return null;
@@ -85,7 +108,8 @@ export function createStudySession({
   function clearActiveCard() {
     activeCardId = null;
     activeCardIsEarly = false;
-    cardShownAt = null;
+    elapsedActiveMs = 0;
+    activeTimerStart = null;
     revealed = false;
   }
 
@@ -113,7 +137,7 @@ export function createStudySession({
     if (activeCardId === null && q.card) {
       activeCardId = q.card.id;
       activeCardIsEarly = false;
-      cardShownAt = now;
+      startCardTimer(now);
       revealed = false;
       activeCard = q.card;
     }
@@ -153,8 +177,9 @@ export function createStudySession({
     };
 
     const { updatedCard, reviewRecord } = computeReview(activeCard, delta, settings.intervals, now);
-    if (cardShownAt !== null) {
-      reviewRecord.durationMs = Math.max(500, Math.min(now - cardShownAt, MAX_REVIEW_DURATION_MS));
+    const activeDuration = getActiveDurationMs(now);
+    if (activeDuration !== null) {
+      reviewRecord.durationMs = activeDuration;
     }
 
     let deckNewUpdate = null;
@@ -209,7 +234,7 @@ export function createStudySession({
       if (sessionCount > 0) sessionCount--;
       activeCardId = action.previousCard.id;
       activeCardIsEarly = Boolean(action.previousWasEarly);
-      cardShownAt = nowFn();
+      startCardTimer(nowFn());
       revealed = false;
       return action.previousCard;
     } finally {
@@ -224,14 +249,14 @@ export function createStudySession({
     if (q.card) {
       activeCardId = q.card.id;
       activeCardIsEarly = false;
-      cardShownAt = now;
+      startCardTimer(now);
       revealed = false;
       return true;
     }
     if (q.nextUpcomingCard) {
       activeCardId = q.nextUpcomingCard.id;
       activeCardIsEarly = true;
-      cardShownAt = now;
+      startCardTimer(now);
       revealed = false;
       return true;
     }
@@ -242,7 +267,8 @@ export function createStudySession({
     if (isSubmitting) return false;
     const q = getQueue(nowFn());
     const batchStep = q.dailyLimit > 0 ? q.dailyLimit : 5;
-    extraNewAllowed += batchStep;
+    const deficit = Math.max(0, q.introducedToday - (q.dailyLimit + extraNewAllowed));
+    extraNewAllowed += deficit + batchStep;
     return true;
   }
 
@@ -282,7 +308,7 @@ export function createStudySession({
       const next = !deck.reverseMode;
       const updatedDeck = await persistUpdateDeck(deck.id, { reverseMode: next });
       deck = updatedDeck || { ...deck, reverseMode: next };
-      if (activeCardId !== null) cardShownAt = nowFn();
+      if (activeCardId !== null) startCardTimer(nowFn());
       revealed = false;
       return Boolean(deck.reverseMode);
     } finally {
@@ -301,6 +327,8 @@ export function createStudySession({
     editCard,
     deleteCard: removeCard,
     toggleReverseMode,
+    pauseTimer,
+    resumeTimer,
     isBusy: () => isSubmitting,
     isRevealed: () => revealed,
     canUndo: () => Boolean(lastAction),
@@ -310,6 +338,7 @@ export function createStudySession({
 
 export async function renderStudyView(container, ctx, deckId) {
   const initialDeck = await getDeck(deckId);
+  if (ctx.isStale?.()) return () => {};
   if (!initialDeck) {
     showToast('Deck not found.', 'error');
     ctx.navigate('decks');
@@ -317,7 +346,9 @@ export async function renderStudyView(container, ctx, deckId) {
   }
 
   const settings = await getSettings();
+  if (ctx.isStale?.()) return () => {};
   const initialCards = await listCardsByDeck(deckId);
+  if (ctx.isStale?.()) return () => {};
   const session = createStudySession({
     deck: initialDeck,
     cards: initialCards,
@@ -472,6 +503,16 @@ export async function renderStudyView(container, ctx, deckId) {
   }
 
   document.addEventListener('keydown', onKeyDown);
+
+  function onVisibilityChange() {
+    if (destroyed) return;
+    if (document.visibilityState === 'hidden') {
+      session.pauseTimer();
+    } else if (document.visibilityState === 'visible') {
+      session.resumeTimer();
+    }
+  }
+  document.addEventListener('visibilitychange', onVisibilityChange);
 
   async function toggleReverseMode() {
     if (destroyed || session.isBusy()) return;
@@ -648,5 +689,6 @@ export async function renderStudyView(container, ctx, deckId) {
     destroyed = true;
     clearTimer();
     document.removeEventListener('keydown', onKeyDown);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
   };
 }

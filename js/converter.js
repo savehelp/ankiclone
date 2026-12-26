@@ -164,30 +164,48 @@ function readAnkiDatabase(db, fallbackDeckName) {
     }
   }
 
-  // Pick sample field names from the most common note type
-  const midCounts = new Map();
-  for (const n of notes) midCounts.set(n.mid, (midCounts.get(n.mid) ?? 0) + 1);
-  let topMid = null;
-  let topCount = -1;
-  for (const [mid, cnt] of midCounts) {
-    if (cnt > topCount) {
-      topCount = cnt;
-      topMid = mid;
-    }
+  // Group notes by note type (mid) so multi-note-type .apkg decks never misalign fields
+  const grouped = new Map();
+  for (const n of notes) {
+    if (!grouped.has(n.mid)) grouped.set(n.mid, []);
+    grouped.get(n.mid).push(n);
   }
-  const topModel = topMid ? models.get(topMid) : null;
-  const fieldNames = Array.from({ length: Math.max(2, maxFields) }, (_, i) => {
-    return topModel?.fields?.[i] || `Field ${i + 1}`;
-  });
 
-  const deckNames = [...new Set(notes.map((n) => n.deckName))].filter(Boolean);
+  const noteTypes = [...grouped.entries()]
+    .sort((a, b) => b[1].length - a[1].length)
+    .map(([mid, groupNotes]) => {
+      const model = models.get(mid);
+      const groupMaxFields = groupNotes.reduce((m, n) => Math.max(m, n.fields.length), 2);
+      const groupFieldNames = Array.from({ length: Math.max(2, groupMaxFields) }, (_, i) => {
+        return model?.fields?.[i] || `Field ${i + 1}`;
+      });
+      const groupDeckNames = [...new Set(groupNotes.map((n) => n.deckName))].filter(Boolean);
+      return {
+        mid,
+        modelName: model?.name || `Note Type ${mid}`,
+        notes: groupNotes,
+        fieldNames: groupFieldNames,
+        templates: model?.tmpls || [],
+        deckNames: groupDeckNames.length > 0 ? groupDeckNames : [fallbackDeckName],
+      };
+    });
+
+  const primary = noteTypes[0] || {
+    mid: 'default',
+    modelName: 'Anki Note',
+    notes,
+    fieldNames: Array.from({ length: Math.max(2, maxFields) }, (_, i) => `Field ${i + 1}`),
+    templates: [],
+    deckNames: [fallbackDeckName],
+  };
 
   return {
-    notes,
-    fieldNames,
-    deckNames: deckNames.length > 0 ? deckNames : [fallbackDeckName],
-    modelName: topModel?.name || 'Anki Note',
-    templates: topModel?.tmpls || [],
+    notes: primary.notes,
+    fieldNames: primary.fieldNames,
+    deckNames: primary.deckNames,
+    modelName: primary.modelName,
+    templates: primary.templates,
+    noteTypes,
   };
 }
 
@@ -229,7 +247,7 @@ function buildConvertedDeck({
     let status = 'new';
     let stage = 0;
     let dueAt = null;
-    if (mapIntervals && n.ivl > 0) {
+    if (mapIntervals && n.ivl !== 0) {
       stage = mapDaysToStage(n.ivl, intervals);
       status = 'learning';
       dueAt = now + intervals[stage];
@@ -273,6 +291,11 @@ function initUI() {
     .then((s) => {
       if (Array.isArray(s?.intervals) && s.intervals.length > 0) {
         userIntervals = [...s.intervals];
+      }
+      if (s?.theme === 'light' || s?.theme === 'dark') {
+        document.documentElement.dataset.theme = s.theme;
+      } else {
+        delete document.documentElement.dataset.theme;
       }
     })
     .catch(() => {});
@@ -336,23 +359,29 @@ function initUI() {
       }
 
       setStatus(`Loaded ${loadedModel.notes.length.toLocaleString()} note(s) from ${dbEntryName}.`);
-      renderOptions();
+      renderOptions(0);
     } catch (err) {
       setStatus(err.message, true);
       showToast(err.message, 'error', 4000);
     }
   });
 
-  function renderOptions() {
+  function renderOptions(activeNoteTypeIdx = 0) {
     const m = loadedModel;
-    const auto = guessAnkiFields(m.notes, m.fieldNames, m.templates, cleanAnkiHtml);
-    const samples = getFieldSamples(m.notes, m.fieldNames.length, cleanAnkiHtml);
+    const nt = m.noteTypes?.[activeNoteTypeIdx] || m;
+    const activeNotes = nt.notes;
+    const activeFieldNames = nt.fieldNames;
+    const activeTemplates = nt.templates;
+    const activeDeckNames = nt.deckNames;
+
+    const auto = guessAnkiFields(activeNotes, activeFieldNames, activeTemplates, cleanAnkiHtml);
+    const samples = getFieldSamples(activeNotes, activeFieldNames.length, cleanAnkiHtml);
 
     const buildSideState = (selectedIndices) => {
-      const selected = selectedIndices.filter((idx) => idx >= 0 && idx < m.fieldNames.length);
+      const selected = selectedIndices.filter((idx) => idx >= 0 && idx < activeFieldNames.length);
       const selectedSet = new Set(selected);
       const rows = selected.map((idx) => ({ idx, checked: true }));
-      for (let i = 0; i < m.fieldNames.length; i++) {
+      for (let i = 0; i < activeFieldNames.length; i++) {
         if (!selectedSet.has(i)) rows.push({ idx: i, checked: false });
       }
       return rows;
@@ -365,15 +394,31 @@ function initUI() {
       .map(([key, info]) => `<option value="${esc(key)}" ${key === 'blank' ? 'selected' : ''}>${esc(info.label)}</option>`)
       .join('');
 
+    const noteTypeSelectorHtml =
+      m.noteTypes && m.noteTypes.length > 1
+        ? `<div class="field">
+            <label for="conv-notetype">Note type (${m.noteTypes.length} found)</label>
+            <select id="conv-notetype" class="select">
+              ${m.noteTypes
+                .map(
+                  (entry, i) =>
+                    `<option value="${i}" ${i === activeNoteTypeIdx ? 'selected' : ''}>${esc(entry.modelName)} (${entry.notes.length.toLocaleString()} notes)</option>`
+                )
+                .join('')}
+            </select>
+          </div>`
+        : '';
+
     const defaultDeckName =
-      m.deckNames.length === 1 ? m.deckNames[0] : m.fallbackDeckName;
+      activeDeckNames.length === 1 ? activeDeckNames[0] : m.fallbackDeckName;
 
     optionsPanel.classList.remove('hidden');
     optionsPanel.innerHTML = `
       <div class="panel-header">
         <h2 class="panel-title">2. Configure Conversion</h2>
-        <span class="badge">${m.notes.length.toLocaleString()} notes</span>
+        <span class="badge">${activeNotes.length.toLocaleString()} notes</span>
       </div>
+      ${noteTypeSelectorHtml}
       <div class="field">
         <label for="conv-deck-name">Output deck name</label>
         <input id="conv-deck-name" class="input" type="text" value="${esc(defaultDeckName)}">
@@ -421,10 +466,14 @@ function initUI() {
       <div id="direct-import-status" style="margin-top:10px;"></div>
     `;
 
+    optionsPanel.querySelector('#conv-notetype')?.addEventListener('change', (e) => {
+      renderOptions(Number(e.target.value));
+    });
+
     const renderFieldPicker = (listEl, state) => {
       listEl.innerHTML = state
         .map((item, pos) => {
-          const name = m.fieldNames[item.idx] || `Field ${item.idx + 1}`;
+          const name = activeFieldNames[item.idx] || `Field ${item.idx + 1}`;
           const sample = samples[item.idx];
           const sampleText = sample ? `"${sample}"` : '(empty/media)';
           return `
@@ -489,7 +538,7 @@ function initUI() {
         deckName: optionsPanel.querySelector('#conv-deck-name').value.trim() || m.fallbackDeckName,
         frontIndices: frontState.filter((r) => r.checked).map((r) => r.idx),
         backIndices: backState.filter((r) => r.checked).map((r) => r.idx),
-        fieldNames: m.fieldNames,
+        fieldNames: activeFieldNames,
         separator,
         includeLabels: optionsPanel.querySelector('#conv-include-labels').checked,
         cleanHtml: optionsPanel.querySelector('#conv-clean-html').checked,
@@ -512,12 +561,13 @@ function initUI() {
         previewWrap.innerHTML = `<div class="banner banner-warning" style="margin:0;">Select at least one Front field and one Back field to preview cards.</div>`;
         return;
       }
-      const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
+      // Only convert a small slice for instant preview on 5k-10k note decks
+      const { cards } = buildConvertedDeck({ notes: activeNotes.slice(0, 50), ...p });
       const sample = cards.slice(0, 10);
       previewWrap.innerHTML = `
         <div class="panel-header" style="margin-bottom:6px;">
           <h3 class="panel-title" style="font-size:0.95rem;">3. Preview Cards</h3>
-          <span class="small muted">First ${sample.length} of ${cards.length.toLocaleString()} cards</span>
+          <span class="small muted">First ${sample.length} of ${activeNotes.length.toLocaleString()} notes</span>
         </div>
         <div class="table-wrap">
           <table class="preview-table">
@@ -540,7 +590,7 @@ function initUI() {
       `;
     };
 
-    ['#conv-deck-name', '#conv-separator', '#conv-include-labels', '#conv-clean-html', '#conv-map-ivl', '#conv-ladder-str'].forEach(
+    ['#conv-separator', '#conv-include-labels', '#conv-clean-html', '#conv-map-ivl', '#conv-ladder-str'].forEach(
       (sel) => optionsPanel.querySelector(sel).addEventListener('input', updatePreview)
     );
     optionsPanel.querySelectorAll('#conv-separator, #conv-include-labels, #conv-clean-html, #conv-map-ivl').forEach((el) =>
@@ -556,7 +606,7 @@ function initUI() {
       try {
         const p = getParams();
         ensureSelectionValid(p);
-        const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
+        const { cards } = buildConvertedDeck({ notes: activeNotes, ...p });
         if (cards.length === 0) throw new Error('No non-empty cards to import.');
         await openDB();
         const createdDeck = await createDeck({
@@ -585,7 +635,7 @@ function initUI() {
       try {
         const p = getParams();
         ensureSelectionValid(p);
-        const { deck, cards } = buildConvertedDeck({ notes: m.notes, ...p });
+        const { deck, cards } = buildConvertedDeck({ notes: activeNotes, ...p });
         const payload = buildBackupPayload({
           settings: {
             intervals: p.intervals,
@@ -610,7 +660,7 @@ function initUI() {
       try {
         const p = getParams();
         ensureSelectionValid(p);
-        const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
+        const { cards } = buildConvertedDeck({ notes: activeNotes, ...p });
         const tsv = serializeTsv(cards);
         const filename = `${sanitizeFilename(p.deckName)}.tsv`;
         await deliverFile(tsv, filename, 'text/tab-separated-values;charset=utf-8');

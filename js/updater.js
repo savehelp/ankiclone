@@ -8,6 +8,7 @@ let swReg = null;
 let reloading = false;
 let lastCheckAt = 0;
 let initialized = false;
+let notifiedUpdating = false;
 let onUpdatingCallback = null;
 let updateStatus = {
   state: 'idle',
@@ -40,6 +41,12 @@ export function getUpdateStatus() {
   return { ...updateStatus };
 }
 
+function notifyUpdatingOnce(commit) {
+  if (notifiedUpdating || typeof onUpdatingCallback !== 'function') return;
+  notifiedUpdating = true;
+  onUpdatingCallback(commit || 'latest');
+}
+
 function triggerReloadOnce(targetCommit = null) {
   if (reloading || typeof window === 'undefined') return;
   if (targetCommit) {
@@ -53,9 +60,7 @@ function triggerReloadOnce(targetCommit = null) {
     }
   }
   reloading = true;
-  if (typeof onUpdatingCallback === 'function') {
-    onUpdatingCallback(targetCommit || 'latest');
-  }
+  notifyUpdatingOnce(targetCommit || 'latest');
   setTimeout(() => {
     window.location.reload();
   }, 150);
@@ -127,9 +132,7 @@ export async function checkForAppUpdate({ force = false, silent = false } = {}) 
       remoteCommit,
     };
 
-    if (typeof onUpdatingCallback === 'function') {
-      onUpdatingCallback(remoteCommit);
-    }
+    notifyUpdatingOnce(remoteCommit);
 
     if (swReg?.waiting) {
       promptWorkerSkipWaiting(swReg.waiting);
@@ -174,12 +177,14 @@ export async function initAutoUpdater({ onUpdating } = {}) {
   onUpdatingCallback = onUpdating || null;
 
   if ('serviceWorker' in navigator) {
-    const hadController = Boolean(navigator.serviceWorker.controller);
+    let hasController = Boolean(navigator.serviceWorker.controller);
 
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hadController) {
-        triggerReloadOnce();
+      if (!hasController) {
+        hasController = true;
+        return;
       }
+      triggerReloadOnce();
     });
 
     try {
@@ -188,7 +193,7 @@ export async function initAutoUpdater({ onUpdating } = {}) {
         updateViaCache: 'none',
       });
 
-      if (swReg.waiting && hadController) {
+      if (swReg.waiting && hasController) {
         promptWorkerSkipWaiting(swReg.waiting);
       }
       if (swReg.installing) {

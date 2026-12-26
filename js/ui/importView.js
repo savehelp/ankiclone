@@ -13,6 +13,7 @@ import { esc, showToast, sanitizeFilename } from './helpers.js';
 
 export async function renderImportView(container, ctx) {
   let decks = await listDecks();
+  if (ctx.isStale?.()) return;
   let parsed = null;
   let loadedFilename = '';
   let rawText = '';
@@ -81,9 +82,9 @@ export async function renderImportView(container, ctx) {
 
   fileInput.addEventListener('change', async () => {
     const file = fileInput.files?.[0];
+    fileInput.value = '';
     if (!file) return;
     if (file.name.toLowerCase().endsWith('.apkg')) {
-      fileInput.value = '';
       loadedFilename = file.name;
       filenameSpan.textContent = file.name;
       previewPanel.classList.remove('hidden');

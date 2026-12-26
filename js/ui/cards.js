@@ -13,6 +13,7 @@ const PAGE_SIZE = 50;
 
 export async function renderCardsView(container, ctx, deckId) {
   const deck = await getDeck(deckId);
+  if (ctx.isStale?.()) return;
   if (!deck) {
     showToast('Deck not found.', 'error');
     ctx.navigate('decks');
@@ -20,7 +21,9 @@ export async function renderCardsView(container, ctx, deckId) {
   }
 
   const settings = await getSettings();
+  if (ctx.isStale?.()) return;
   let allCards = await listCardsByDeck(deckId);
+  if (ctx.isStale?.()) return;
   let searchQuery = '';
   let statusFilter = 'all';
   let visibleCount = PAGE_SIZE;

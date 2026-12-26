@@ -17,11 +17,15 @@ export function decodeHtmlEntities(str) {
   return String(str ?? '').replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
     if (ent.startsWith('#x') || ent.startsWith('#X')) {
       const code = parseInt(ent.slice(2), 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : full;
     }
     if (ent.startsWith('#')) {
       const code = parseInt(ent.slice(1), 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : full;
     }
     return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, ent) ? NAMED_ENTITIES[ent] : full;
   });
@@ -203,6 +207,10 @@ export function parseAnkiHeaders(rawText) {
       lower.startsWith('#guid column:')
     ) {
       isAnkiText = true;
+    } else {
+      // Unrecognized leading '#' line belongs to actual card data (e.g. "#1,one")
+      bodyStart = i;
+      break;
     }
     bodyStart = i + 1;
   }
@@ -343,10 +351,29 @@ export function parseImportInput(rawText, filename = '', forcedDelimiter = null)
   const delimiter = forcedDelimiter || anki.delimiter || detectDelimiter(anki.body, filename);
 
   let rows;
-  try {
-    rows = parseDelimited(anki.body, delimiter);
-  } catch (err) {
-    return { ok: false, error: err.message, format: anki.isAnkiText ? 'anki-txt' : 'delimited', rows: [] };
+  if (delimiter === '\t') {
+    // For TSV / Anki tab-separated text, avoid RFC-4180 stripping leading literal quotes
+    // like `"hola" means hello`. Only treat a cell as quoted if the entire cell is wrapped in quotes.
+    rows = stripBom(anki.body)
+      .split(/\r\n|\r|\n/)
+      .map((line) =>
+        line.split('\t').map((cell) => {
+          if (cell.length >= 2 && cell.startsWith('"') && cell.endsWith('"')) {
+            const inner = cell.slice(1, -1);
+            if (!inner.replace(/""/g, '').includes('"')) {
+              return inner.replace(/""/g, '"');
+            }
+          }
+          return cell;
+        })
+      )
+      .filter((r) => r.some((cell) => cell.trim() !== ''));
+  } else {
+    try {
+      rows = parseDelimited(anki.body, delimiter);
+    } catch (err) {
+      return { ok: false, error: err.message, format: anki.isAnkiText ? 'anki-txt' : 'delimited', rows: [] };
+    }
   }
 
   if (rows.length === 0) {
@@ -410,9 +437,14 @@ export function planCardImport(parsedCards, existingDeckCards, duplicateMode = '
     }
 
     if (key && seenInBatch.has(key)) {
-      if (duplicateMode === 'update' && toInsert.length > 0) {
-        const prev = toInsert.find((c) => c.front === key);
-        if (prev) prev.back = back;
+      if (duplicateMode === 'update') {
+        const prevInsert = toInsert.find((c) => c.front === key);
+        if (prevInsert) {
+          prevInsert.back = back;
+        } else {
+          const prevUpdate = toUpdate.find((c) => String(c.front ?? '').trim() === key);
+          if (prevUpdate) prevUpdate.back = back;
+        }
       }
       skipped++;
       continue;

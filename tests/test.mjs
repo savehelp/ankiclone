@@ -22,6 +22,7 @@ import {
   summarizeTodayReviews,
   MAX_REVIEW_DURATION_MS,
   DEFAULT_PACE_MS_PER_CARD,
+  estimateDeckPaceByDeck,
   estimateDeckTimeSpentByDeck,
   estimateDeckTimeLeftMs,
   formatTimeLeft,
@@ -36,6 +37,7 @@ import {
 
 import {
   cleanAnkiHtml,
+  decodeHtmlEntities,
   parseDelimited,
   parseImportInput,
   planCardImport,
@@ -955,4 +957,181 @@ test('createStudySession.rate records clamped durationMs on reviewRecord', async
   assert.equal(session.reveal(), true);
   const res = await session.rate(1);
   assert.equal(res.reviewRecord.durationMs, 12_500);
+});
+
+// ─── 12. Audit Bug Regression Tests ──────────────────────────────────────────
+
+test('addMoreNewCards always adds a full batch even after earlier batches today', () => {
+  const t0 = 1_766_700_000_000;
+  const today = getLocalDateKey(t0);
+  const deck = {
+    id: 'd1',
+    name: 'Spanish',
+    dailyNewLimit: 5,
+    newIntroducedDate: today,
+    newIntroducedCount: 10, // user already did 2 batches, then reopened Study
+  };
+  const cards = Array.from({ length: 20 }, (_, i) => ({
+    id: `n_${i}`,
+    deckId: 'd1',
+    front: `w${i}`,
+    back: `m${i}`,
+    status: 'new',
+    stage: 0,
+    dueAt: null,
+    createdAt: i,
+  }));
+  const session = createStudySession({
+    deck,
+    cards,
+    settings: { intervals: [...DEFAULT_INTERVALS_MS], dailyNewLimit: 5 },
+    nowFn: () => t0,
+    persistReview: async () => null,
+    persistUndo: async () => null,
+    persistUpdateCard: async () => null,
+    persistDeleteCard: async () => {},
+    persistUpdateDeck: async () => null,
+  });
+
+  // Initially at batch complete screen
+  assert.equal(session.getState().activeCard, null);
+  assert.equal(session.getState().q.newRemainingToday, 0);
+
+  // One tap MUST unlock a full batch of 5 immediately
+  assert.equal(session.addMoreNewCards(), true);
+  const after = session.getState();
+  assert.equal(after.activeCard.id, 'n_0');
+  assert.equal(after.q.newRemainingToday, 5);
+});
+
+test('decodeHtmlEntities safely handles out-of-range numeric entities without throwing', () => {
+  assert.equal(decodeHtmlEntities('&#9999999; &amp; &#x110000; &#65;'), '&#9999999; & &#x110000; A');
+});
+
+test('pauseTimer and resumeTimer exclude backgrounded sleep time from review duration', async () => {
+  const t0 = 1_766_700_000_000;
+  const fx = makeStudyFixture(t0);
+  const cards = [
+    { id: 'A', deckId: 'd1', front: 'alpha', back: '1', status: 'new', stage: 0, dueAt: null, createdAt: 1 },
+  ];
+  const session = fx.makeSession(cards);
+  assert.equal(session.getState().activeCard.id, 'A');
+
+  // Study 3s, background phone for 10 minutes, return and finish in 2s
+  fx.setNow(t0 + 3_000);
+  session.pauseTimer();
+  fx.setNow(t0 + 603_000);
+  session.resumeTimer();
+  fx.setNow(t0 + 605_000);
+  assert.equal(session.reveal(), true);
+  const res = await session.rate(1);
+  assert.equal(res.reviewRecord.durationMs, 5_000);
+});
+
+test('estimateDeckPaceByDeck prevents pre-mapped Anki cards from skewing pace', () => {
+  const reviews = [
+    { deckId: 'd1', cardId: 'c1', reviewedAt: 10_000, durationMs: 10_000 },
+  ];
+  const pace = estimateDeckPaceByDeck(reviews).get('d1');
+  assert.equal(pace.totalMs, 10_000);
+  assert.equal(pace.reviewedCardCount, 1);
+
+  // 500 cards pre-mapped as learning (only 1 actually timed) + 100 remaining
+  const est = estimateDeckTimeLeftMs({
+    totalCards: 600,
+    remainingNew: 100,
+    dueCount: 0,
+    totalTimeSpentMs: pace.totalMs,
+    timedCardCount: pace.reviewedCardCount,
+  });
+  assert.equal(est, 1_000_000); // 10s/card * 100 remaining = 1000s, NOT 20ms/card * 100
+});
+
+test('importer keeps non-Anki # rows, tolerates unquoted leading quotes in TSV, and updates intra-batch existing cards', () => {
+  const csv = '#1,one\n#2,two';
+  const csvRes = parseImportInput(csv, 'nums.csv');
+  assert.equal(csvRes.ok, true);
+  assert.equal(csvRes.rows.length, 2);
+  assert.deepEqual(csvRes.rows[0], ['#1', 'one']);
+
+  const tsv = '"hola" means hello\tgreeting\nadios\tbye';
+  const tsvRes = parseImportInput(tsv, 'vocab.tsv');
+  assert.equal(tsvRes.ok, true);
+  assert.equal(tsvRes.rows.length, 2);
+  assert.equal(tsvRes.rows[0][0], '"hola" means hello');
+
+  const existing = [{ id: 'e1', deckId: 'd1', front: '犬', back: 'old', status: 'learning', stage: 2, dueAt: 1000 }];
+  const plan = planCardImport(
+    [
+      { front: '犬', back: 'first' },
+      { front: '犬', back: 'second' },
+    ],
+    existing,
+    'update'
+  );
+  assert.equal(plan.toUpdate.length, 1);
+  assert.equal(plan.toUpdate[0].back, 'second');
+});
+
+test('validateIntervals rejects duplicate steps and validateBackup checks learning dueAt and review refs', () => {
+  assert.equal(validateIntervals([60_000, 60_000]).ok, false);
+
+  const valid = buildBackupPayload({
+    settings: { intervals: [...DEFAULT_INTERVALS_MS], dailyNewLimit: 20, theme: 'system' },
+    decks: [{ id: 'd1', name: 'Deck 1' }],
+    cards: [{ id: 'c1', deckId: 'd1', front: 'a', back: 'b', status: 'learning', stage: 0, dueAt: 1000 }],
+    reviews: [{ id: 'r1', cardId: 'c1', deckId: 'd1', reviewedAt: 500 }],
+  });
+  assert.equal(validateBackup(valid).ok, true);
+
+  assert.equal(
+    validateBackup({
+      ...valid,
+      cards: [{ ...valid.cards[0], dueAt: null }],
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateBackup({
+      ...valid,
+      reviews: [{ ...valid.reviews[0], cardId: 'missing' }],
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateBackup({
+      ...valid,
+      reviews: [{ ...valid.reviews[0], deckId: 'missing' }],
+    }).ok,
+    false
+  );
+});
+
+test('convertApkgBuffer maps negative Anki learning intervals and creates unique card IDs', () => {
+  const tmpDb = path.join(os.tmpdir(), `ankiclone-negivl-${process.pid}-${Date.now()}.sqlite`);
+  const db = new DatabaseSync(tmpDb);
+  db.exec(`
+    CREATE TABLE col (decks TEXT, models TEXT);
+    CREATE TABLE notes (id INTEGER PRIMARY KEY, flds TEXT);
+    CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER, ivl INTEGER, type INTEGER);
+  `);
+  db.prepare('INSERT INTO col (decks, models) VALUES (?, ?)').run(
+    JSON.stringify({ '1': { name: 'Default' }, '5': { name: 'Learning' } }),
+    JSON.stringify({
+      '1': { name: 'Basic', flds: [{ name: 'Front' }, { name: 'Back' }], tmpls: [{ qfmt: '{{Front}}', afmt: '{{Back}}' }] },
+    })
+  );
+  db.prepare('INSERT INTO notes (id, flds) VALUES (?, ?)').run(1, 'hola\x1fhello');
+  db.prepare('INSERT INTO cards (id, nid, ivl, type) VALUES (?, ?, ?, ?)').run(10, 1, -600, 1); // 10 min in seconds
+  db.close();
+
+  const dbBytes = fs.readFileSync(tmpDb);
+  fs.unlinkSync(tmpDb);
+  const apkg = makeSimpleZip([{ name: 'collection.anki21', data: dbBytes }]);
+
+  const r1 = convertApkgBuffer(apkg, { mapIntervals: true, now: 1_700_000_000_000 });
+  const r2 = convertApkgBuffer(apkg, { mapIntervals: true, now: 1_700_000_000_000 });
+  assert.equal(r1.cards[0].status, 'learning');
+  assert.equal(r1.cards[0].stage, 1); // 10m
+  assert.notEqual(r1.cards[0].id, r2.cards[0].id);
 });

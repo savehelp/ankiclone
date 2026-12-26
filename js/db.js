@@ -126,13 +126,20 @@ export async function getDeck(deckId) {
   return deck || null;
 }
 
+function sanitizeDailyNewLimit(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  return Math.max(0, Math.trunc(num));
+}
+
 export async function createDeck({ name, description = '', dailyNewLimit = null, reverseMode = false }) {
   const now = Date.now();
   const deck = {
     id: generateId('deck'),
     name: String(name).trim(),
     description: String(description ?? '').trim(),
-    dailyNewLimit: dailyNewLimit === null || dailyNewLimit === '' ? null : Math.max(0, Math.trunc(Number(dailyNewLimit))),
+    dailyNewLimit: sanitizeDailyNewLimit(dailyNewLimit),
     reverseMode: Boolean(reverseMode),
     newIntroducedDate: null,
     newIntroducedCount: 0,
@@ -152,9 +159,13 @@ export async function updateDeck(deckId, patch) {
   const store = tx.objectStore('decks');
   const existing = await reqToPromise(store.get(deckId));
   if (!existing) throw new Error('Deck not found');
+  const sanitizedPatch = { ...patch };
+  if ('dailyNewLimit' in sanitizedPatch) {
+    sanitizedPatch.dailyNewLimit = sanitizeDailyNewLimit(sanitizedPatch.dailyNewLimit);
+  }
   const updated = {
     ...existing,
-    ...patch,
+    ...sanitizedPatch,
     id: existing.id,
     updatedAt: Date.now(),
   };
@@ -367,8 +378,8 @@ export async function replaceAllData(payload) {
 }
 
 /**
- * Import native AnkiClone JSON decks/cards/reviews by merging into existing database.
- * Uses new deck IDs only if colliding? By default preserves IDs where safe or remaps into target deck.
+ * Import native AnkiClone JSON cards/reviews into targetDeck with fresh unique IDs
+ * so importing the same deck twice never overwrites or moves cards from another deck.
  */
 export async function importNativeDeckData({ targetDeck, cards, reviews = [], preserveScheduling = true }) {
   const db = await openDB();
@@ -376,11 +387,15 @@ export async function importNativeDeckData({ targetDeck, cards, reviews = [], pr
   const cardsStore = tx.objectStore('cards');
   const reviewsStore = tx.objectStore('reviews');
   const now = Date.now();
+  const idMap = new Map();
 
   for (const c of cards) {
+    const newId = generateId('card');
+    idMap.set(c.id, newId);
     const cardRecord = preserveScheduling
-      ? { ...c, deckId: targetDeck.id }
+      ? { ...c, id: newId, deckId: targetDeck.id }
       : makeNewCard({
+          id: newId,
           deckId: targetDeck.id,
           front: c.front,
           back: c.back,
@@ -391,7 +406,14 @@ export async function importNativeDeckData({ targetDeck, cards, reviews = [], pr
 
   if (preserveScheduling && reviews.length > 0) {
     for (const r of reviews) {
-      reviewsStore.put({ ...r, deckId: targetDeck.id });
+      const mappedCardId = idMap.get(r.cardId);
+      if (!mappedCardId) continue;
+      reviewsStore.put({
+        ...r,
+        id: generateId('rev'),
+        cardId: mappedCardId,
+        deckId: targetDeck.id,
+      });
     }
   }
 

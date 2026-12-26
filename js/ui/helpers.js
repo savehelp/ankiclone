@@ -20,10 +20,15 @@ export function showToast(message, type = 'info', durationMs = 2800) {
 }
 
 let activeModalClose = null;
+let activeBackdropHandler = null;
 
 export function closeModal() {
   const root = document.getElementById('modal-root');
   if (!root) return;
+  if (activeBackdropHandler) {
+    root.removeEventListener('click', activeBackdropHandler);
+    activeBackdropHandler = null;
+  }
   root.classList.add('hidden');
   root.innerHTML = '';
   if (activeModalClose) {
@@ -46,13 +51,12 @@ export function openModal({ title, bodyHtml, onMount, onClose }) {
   `;
   root.classList.remove('hidden');
 
-  const onBackdrop = (e) => {
+  activeBackdropHandler = (e) => {
     if (e.target === root) {
-      root.removeEventListener('click', onBackdrop);
       closeModal();
     }
   };
-  root.addEventListener('click', onBackdrop);
+  root.addEventListener('click', activeBackdropHandler);
 
   if (typeof onMount === 'function') {
     onMount(root.querySelector('.modal-box'), closeModal);

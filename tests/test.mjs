@@ -35,7 +35,7 @@ import {
 } from '../js/importer.js';
 
 import { convertApkgBuffer } from '../tools/convert_apkg.mjs';
-import { guessAnkiFields } from '../js/ankiFields.js';
+import { guessAnkiFields, joinCardFields } from '../js/ankiFields.js';
 import { isNewerBuildAvailable } from '../js/updater.js';
 
 // ─── 1. Duration Parsing & Formatting ────────────────────────────────────────
@@ -457,7 +457,10 @@ test('guessAnkiFields skips ID/numeric/constant/media columns using templates an
     [{ qfmt: '{{Spanish}}', afmt: '{{FrontSide}}<hr id=answer>{{hint:English}}' }],
     cleanAnkiHtml
   );
-  assert.deepEqual(tplResult, { frontIdx: 1, backIdx: 2 });
+  assert.deepEqual(
+    { frontIdx: tplResult.frontIdx, backIdx: tplResult.backIdx },
+    { frontIdx: 1, backIdx: 2 }
+  );
 
   // Case B: template-less (.anki21b) heuristic skips constant ID & media-only fields
   const spanishNoTemplate = [
@@ -471,7 +474,10 @@ test('guessAnkiFields skips ID/numeric/constant/media columns using templates an
     [],
     cleanAnkiHtml
   );
-  assert.deepEqual(heurResult, { frontIdx: 1, backIdx: 2 });
+  assert.deepEqual(
+    { frontIdx: heurResult.frontIdx, backIdx: heurResult.backIdx },
+    { frontIdx: 1, backIdx: 2 }
+  );
 
   // Case C: standard 2-field deck
   const basicNotes = [
@@ -479,7 +485,94 @@ test('guessAnkiFields skips ID/numeric/constant/media columns using templates an
     { fields: ['猫', 'cat'] },
   ];
   const basicResult = guessAnkiFields(basicNotes, ['Front', 'Back'], [], cleanAnkiHtml);
-  assert.deepEqual(basicResult, { frontIdx: 0, backIdx: 1 });
+  assert.deepEqual(
+    { frontIdx: basicResult.frontIdx, backIdx: basicResult.backIdx },
+    { frontIdx: 0, backIdx: 1 }
+  );
+});
+
+test('multi-field selection: guessAnkiFields collects all template fields and joinCardFields formats cleanly', () => {
+  const fieldNames = [
+    'ID',
+    'Word to Translate',
+    'Definition',
+    'Part of Speech',
+    'Source Sentence',
+    'Target Sentence',
+  ];
+  const notes = [
+    { fields: ['4338238145', 'el tiempo', 'time; weather', 'noun', 'No tengo tiempo.', 'I have no time.'] },
+    { fields: ['4338238145', 'hablar', 'to speak', 'verb', '', 'To speak Spanish.'] },
+    { fields: ['4338238145', 'la casa', 'the house', 'noun', 'Mi casa es tu casa.', 'My house is your house.'] },
+  ];
+  const auto = guessAnkiFields(
+    notes,
+    fieldNames,
+    [
+      {
+        qfmt: '{{Word to Translate}}',
+        afmt: '{{FrontSide}}<hr>{{Definition}}<br>{{Part of Speech}}<br>{{Source Sentence}}<br>{{Target Sentence}}',
+      },
+    ],
+    cleanAnkiHtml
+  );
+  assert.deepEqual(auto.frontIndices, [1]);
+  assert.deepEqual(auto.backIndices, [2, 3, 4, 5]);
+
+  // Custom order, skips empty Source Sentence without doubling separator
+  const joined = joinCardFields(notes[1].fields, [3, 2, 4, 5], {
+    cleanFn: cleanAnkiHtml,
+    separator: '\n\n',
+    includeLabels: false,
+    fieldNames,
+  });
+  assert.equal(joined, 'verb\n\nto speak\n\nTo speak Spanish.');
+
+  // Optional labels
+  const labeled = joinCardFields(notes[0].fields, [2, 3], {
+    cleanFn: cleanAnkiHtml,
+    separator: '\n\n',
+    includeLabels: true,
+    fieldNames,
+  });
+  assert.equal(labeled, 'Definition: time; weather\n\nPart of Speech: noun');
+});
+
+test('convertApkgBuffer combines multiple backIndices when specified', () => {
+  const tmpDb = path.join(os.tmpdir(), `ankiclone-multifield-${process.pid}-${Date.now()}.sqlite`);
+  const db = new DatabaseSync(tmpDb);
+  db.exec(`
+    CREATE TABLE col (decks TEXT, models TEXT);
+    CREATE TABLE notes (id INTEGER PRIMARY KEY, flds TEXT);
+    CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER, ivl INTEGER, type INTEGER);
+  `);
+  db.prepare('INSERT INTO col (decks, models) VALUES (?, ?)').run(
+    JSON.stringify({ '1': { name: 'Default' }, '9': { name: 'Spanish Multi' } }),
+    JSON.stringify({
+      '200': {
+        name: 'SpanishDict',
+        flds: [{ name: 'ID' }, { name: 'Word' }, { name: 'Definition' }, { name: 'Part of Speech' }],
+        tmpls: [{ qfmt: '{{Word}}', afmt: '{{FrontSide}}<hr>{{Definition}}<br>{{Part of Speech}}' }],
+      },
+    })
+  );
+  db.prepare('INSERT INTO notes (id, flds) VALUES (?, ?)').run(1, '999\x1fhablar\x1fto speak\x1fverb');
+  db.prepare('INSERT INTO cards (id, nid, ivl, type) VALUES (?, ?, ?, ?)').run(11, 1, 0, 0);
+  db.close();
+
+  const dbBytes = fs.readFileSync(tmpDb);
+  fs.unlinkSync(tmpDb);
+
+  const apkg = makeSimpleZip([{ name: 'collection.anki21', data: dbBytes }]);
+  const res = convertApkgBuffer(apkg, {
+    frontIndices: [1],
+    backIndices: [2, 3],
+    separator: '\n\n',
+    includeLabels: true,
+  });
+  assert.equal(res.cards.length, 1);
+  assert.equal(res.cards[0].front, 'Word: hablar');
+  assert.equal(res.cards[0].back, 'Definition: to speak\n\nPart of Speech: verb');
 });
 
 test('convertApkgBuffer automatically skips numeric ID field 0 when front/back omitted', () => {

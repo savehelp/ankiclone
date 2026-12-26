@@ -19,6 +19,35 @@ import {
 } from '../scheduler.js';
 import { esc, openModal, confirmDialog, showToast, formatExactTimestamp } from './helpers.js';
 
+export function renderCardBackHtml(backText) {
+  const str = String(backText ?? '');
+  if (!str.includes('\n\n') && !str.includes('\n---\n')) {
+    return `<div class="flashcard-back">${esc(str)}</div>`;
+  }
+  const blocks = str
+    .split(/\n\n+/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+  if (blocks.length <= 1) {
+    const lines = str.split('\n');
+    const parts = [];
+    for (const line of lines) {
+      if (line.trim() === '---') {
+        parts.push('<hr class="flashcard-back-hr">');
+      } else {
+        parts.push(`<div>${esc(line)}</div>`);
+      }
+    }
+    return `<div class="flashcard-back multiline">${parts.join('')}</div>`;
+  }
+  const htmlParts = blocks.map((block, i) => {
+    if (block === '---') return '<hr class="flashcard-back-hr">';
+    const cls = i === 0 ? 'flashcard-back-primary' : 'flashcard-back-extra';
+    return `<div class="${cls}">${esc(block)}</div>`;
+  });
+  return `<div class="flashcard-back multiline">${htmlParts.join('')}</div>`;
+}
+
 export async function renderStudyView(container, ctx, deckId) {
   let deck = await getDeck(deckId);
   if (!deck) {
@@ -341,7 +370,7 @@ export async function renderStudyView(container, ctx, deckId) {
           <div class="flashcard-front">${esc(activeCard.front)}</div>
           ${
             revealed
-              ? `<div class="flashcard-divider"></div><div class="flashcard-back">${esc(activeCard.back)}</div>`
+              ? `<div class="flashcard-divider"></div>${renderCardBackHtml(activeCard.back)}`
               : `<div class="flashcard-hint">Tap card to reveal answer</div>`
           }
         </div>

@@ -9,8 +9,10 @@
  * Options:
  *   --out <path>         Output file path (default: <input-basename>.json or .tsv)
  *   --format json|tsv    Output format (default: json)
- *   --front <index>      0-based field index for card front (default: 0)
- *   --back <index>       0-based field index for card back (default: 1)
+ *   --front <indices>    0-based field index(es) for front, comma-separated (e.g. 1 or 1,2)
+ *   --back <indices>     0-based field index(es) for back, comma-separated (e.g. 2,3,4,5)
+ *   --sep <kind>         Field separator: blank|newline|divider|dash (default: blank)
+ *   --labels             Prefix fields with their Anki field names
  *   --deck <name>        Override output deck name
  *   --map-intervals      Map existing Anki review intervals onto nearest ladder stage
  *   --keep-html          Do not strip HTML / [sound:...] tags
@@ -24,7 +26,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_INTERVALS_MS, mapDaysToStage } from '../js/scheduler.js';
 import { buildBackupPayload, serializeTsv } from '../js/backup.js';
 import { cleanAnkiHtml } from '../js/importer.js';
-import { guessAnkiFields } from '../js/ankiFields.js';
+import { guessAnkiFields, joinCardFields, FIELD_SEPARATORS } from '../js/ankiFields.js';
 
 /**
  * Minimal ZIP reader supporting Store (method 0) and Deflate (method 8).
@@ -88,6 +90,10 @@ export function convertApkgBuffer(apkgBuffer, options = {}) {
   const {
     frontIdx: explicitFrontIdx = null,
     backIdx: explicitBackIdx = null,
+    frontIndices: explicitFrontIndices = null,
+    backIndices: explicitBackIndices = null,
+    separator = '\n\n',
+    includeLabels = false,
     deckName: overrideDeckName = null,
     mapIntervals = false,
     keepHtml = false,
@@ -155,35 +161,41 @@ export function convertApkgBuffer(apkgBuffer, options = {}) {
       fields: String(n.flds ?? '').split('\x1f'),
     }));
 
-    let frontIdx = explicitFrontIdx;
-    let backIdx = explicitBackIdx;
-
-    if (frontIdx === null || frontIdx === undefined || backIdx === null || backIdx === undefined) {
-      let fieldNames = [];
-      let templates = [];
-      try {
-        const colModelsRow = db.prepare('SELECT models FROM col LIMIT 1').get();
-        if (colModelsRow && colModelsRow.models) {
-          const modelsObj = JSON.parse(colModelsRow.models);
-          const firstModel = Object.values(modelsObj)[0];
-          if (firstModel) {
-            fieldNames = Array.isArray(firstModel.flds) ? firstModel.flds.map((f) => f.name) : [];
-            templates = Array.isArray(firstModel.tmpls) ? firstModel.tmpls : [];
-          }
+    let fieldNames = [];
+    let templates = [];
+    try {
+      const colModelsRow = db.prepare('SELECT models FROM col LIMIT 1').get();
+      if (colModelsRow && colModelsRow.models) {
+        const modelsObj = JSON.parse(colModelsRow.models);
+        const firstModel = Object.values(modelsObj)[0];
+        if (firstModel) {
+          fieldNames = Array.isArray(firstModel.flds) ? firstModel.flds.map((f) => f.name) : [];
+          templates = Array.isArray(firstModel.tmpls) ? firstModel.tmpls : [];
         }
-      } catch {
-        // models column optional in simplified test DBs
       }
-
-      const maxFields = parsedNotes.reduce((m, n) => Math.max(m, n.fields.length), 2);
-      if (fieldNames.length < maxFields) {
-        fieldNames = Array.from({ length: maxFields }, (_, i) => fieldNames[i] || `Field ${i + 1}`);
-      }
-
-      const guessed = guessAnkiFields(parsedNotes, fieldNames, templates, keepHtml ? (s) => String(s ?? '') : cleanAnkiHtml);
-      frontIdx = frontIdx ?? guessed.frontIdx;
-      backIdx = backIdx ?? guessed.backIdx;
+    } catch {
+      // models column optional in simplified test DBs
     }
+
+    const maxFields = parsedNotes.reduce((m, n) => Math.max(m, n.fields.length), 2);
+    if (fieldNames.length < maxFields) {
+      fieldNames = Array.from({ length: maxFields }, (_, i) => fieldNames[i] || `Field ${i + 1}`);
+    }
+
+    const cleanFn = keepHtml ? (s) => String(s ?? '') : cleanAnkiHtml;
+    const guessed = guessAnkiFields(parsedNotes, fieldNames, templates, cleanFn);
+
+    const frontIndices = Array.isArray(explicitFrontIndices) && explicitFrontIndices.length > 0
+      ? explicitFrontIndices
+      : explicitFrontIdx !== null && explicitFrontIdx !== undefined
+        ? [explicitFrontIdx]
+        : guessed.frontIndices;
+
+    const backIndices = Array.isArray(explicitBackIndices) && explicitBackIndices.length > 0
+      ? explicitBackIndices
+      : explicitBackIdx !== null && explicitBackIdx !== undefined
+        ? [explicitBackIdx]
+        : guessed.backIndices;
 
     const deckId = `deck_anki_${now.toString(36)}`;
     const deck = {
@@ -197,13 +209,12 @@ export function convertApkgBuffer(apkgBuffer, options = {}) {
       updatedAt: now,
     };
 
+    const joinOpts = { cleanFn, separator, includeLabels, fieldNames };
     const cards = [];
     for (let i = 0; i < parsedNotes.length; i++) {
       const n = parsedNotes[i];
-      const rawFront = n.fields[frontIdx] ?? '';
-      const rawBack = n.fields[backIdx] ?? '';
-      const front = (keepHtml ? rawFront : cleanAnkiHtml(rawFront)).trim();
-      const back = (keepHtml ? rawBack : cleanAnkiHtml(rawBack)).trim();
+      const front = joinCardFields(n.fields, frontIndices, joinOpts);
+      const back = joinCardFields(n.fields, backIndices, joinOpts);
       if (!front && !back) continue;
 
       const cardInfo = cardByNote.get(String(n.id));
@@ -259,13 +270,22 @@ export function convertApkgBuffer(apkgBuffer, options = {}) {
   }
 }
 
+function parseIndexList(raw) {
+  return String(raw)
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isInteger(n) && n >= 0);
+}
+
 function parseArgs(argv) {
   const opts = {
     input: null,
     out: null,
     format: 'json',
-    frontIdx: null,
-    backIdx: null,
+    frontIndices: null,
+    backIndices: null,
+    separator: '\n\n',
+    includeLabels: false,
     deckName: null,
     mapIntervals: false,
     keepHtml: false,
@@ -275,13 +295,17 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--out') opts.out = argv[++i];
     else if (arg === '--format') opts.format = (argv[++i] || 'json').toLowerCase();
-    else if (arg === '--front') opts.frontIdx = Number(argv[++i]);
-    else if (arg === '--back') opts.backIdx = Number(argv[++i]);
+    else if (arg === '--front') opts.frontIndices = parseIndexList(argv[++i]);
+    else if (arg === '--back') opts.backIndices = parseIndexList(argv[++i]);
+    else if (arg === '--sep') {
+      const key = (argv[++i] || 'blank').toLowerCase();
+      opts.separator = FIELD_SEPARATORS[key]?.value ?? '\n\n';
+    } else if (arg === '--labels') opts.includeLabels = true;
     else if (arg === '--deck') opts.deckName = argv[++i];
     else if (arg === '--map-intervals') opts.mapIntervals = true;
     else if (arg === '--keep-html') opts.keepHtml = true;
     else if (arg === '-h' || arg === '--help') {
-      console.log(`Usage: node tools/convert_apkg.mjs <input.apkg> [--out file] [--format json|tsv] [--front 0] [--back 1] [--deck name] [--map-intervals] [--keep-html]`);
+      console.log(`Usage: node tools/convert_apkg.mjs <input.apkg> [--out file] [--format json|tsv] [--front 1] [--back 2,3,4,5] [--sep blank|newline|divider|dash] [--labels] [--deck name] [--map-intervals] [--keep-html]`);
       process.exit(0);
     } else if (!arg.startsWith('-') && !opts.input) {
       opts.input = arg;
@@ -309,8 +333,10 @@ if (isMain) {
 
     const apkgBuf = fs.readFileSync(opts.input);
     const result = convertApkgBuffer(apkgBuf, {
-      frontIdx: opts.frontIdx,
-      backIdx: opts.backIdx,
+      frontIndices: opts.frontIndices,
+      backIndices: opts.backIndices,
+      separator: opts.separator,
+      includeLabels: opts.includeLabels,
       deckName: opts.deckName,
       mapIntervals: opts.mapIntervals,
       keepHtml: opts.keepHtml,

@@ -1004,3 +1004,116 @@ table.preview-table {
   border-top: 1px solid var(--border);
   margin: 16px 0;
 }
+
+/* Converter multi-field picker */
+.field-picker-heading {
+  display: block;
+  font-size: 0.86rem;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.field-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-picker-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.field-picker-row.checked {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.field-picker-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+
+.field-picker-main input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: var(--primary);
+}
+
+.field-picker-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.field-picker-name {
+  font-size: 0.88rem;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.field-picker-sample {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.field-move-btns {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.field-move-btns .btn-sm {
+  padding: 4px 7px;
+  font-size: 0.82rem;
+  min-width: 28px;
+}
+
+/* Multi-paragraph flashcard back formatting */
+.flashcard-back.multiline {
+  width: 100%;
+  max-width: 520px;
+  text-align: left;
+  font-size: clamp(1rem, 3vw, 1.18rem);
+}
+
+.flashcard-back-primary {
+  font-size: clamp(1.12rem, 3.4vw, 1.38rem);
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: center;
+  margin-bottom: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.flashcard-back-extra {
+  font-size: clamp(0.95rem, 2.8vw, 1.05rem);
+  color: var(--text-muted);
+  line-height: 1.5;
+  margin-top: 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.flashcard-back-hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 10px 0;
+}

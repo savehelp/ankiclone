@@ -140,6 +140,8 @@ export function guessAnkiFields(notes, fieldNames, templates = [], cleanFn = cle
 
   let frontIdx = -1;
   let backIdx = -1;
+  const frontIndices = [];
+  const backIndices = [];
 
   // Step A: Prefer actual Anki card template fields (qfmt / afmt) when available
   if (Array.isArray(templates) && templates.length > 0 && templates[0]) {
@@ -148,19 +150,20 @@ export function guessAnkiFields(notes, fieldNames, templates = [], cleanFn = cle
 
     for (const fName of qFields) {
       const idx = findFieldIndexByName(fName);
-      if (idx >= 0 && stats[idx]?.isUsable) {
-        frontIdx = idx;
-        break;
+      if (idx >= 0 && stats[idx]?.isUsable && !frontIndices.includes(idx)) {
+        frontIndices.push(idx);
       }
     }
 
     for (const fName of aFields) {
       const idx = findFieldIndexByName(fName);
-      if (idx >= 0 && idx !== frontIdx && stats[idx]?.isUsable) {
-        backIdx = idx;
-        break;
+      if (idx >= 0 && stats[idx]?.isUsable && !frontIndices.includes(idx) && !backIndices.includes(idx)) {
+        backIndices.push(idx);
       }
     }
+
+    if (frontIndices.length > 0) frontIdx = frontIndices[0];
+    if (backIndices.length > 0) backIdx = backIndices[0];
   }
 
   // Step B: Smart content + field-name heuristic fallback
@@ -193,5 +196,39 @@ export function guessAnkiFields(notes, fieldNames, templates = [], cleanFn = cle
     backIdx = fallback ? fallback.idx : Math.min(1, fieldCount - 1);
   }
 
-  return { frontIdx, backIdx };
+  if (frontIndices.length === 0) frontIndices.push(frontIdx);
+  if (backIndices.length === 0) backIndices.push(backIdx);
+
+  return { frontIdx, backIdx, frontIndices, backIndices };
+}
+
+export const FIELD_SEPARATORS = Object.freeze({
+  blank: { label: 'Blank line', value: '\n\n' },
+  newline: { label: 'New line', value: '\n' },
+  divider: { label: 'Divider line (---)', value: '\n---\n' },
+  dash: { label: 'Inline dash ( — )', value: ' — ' },
+});
+
+/**
+ * Join multiple selected field indices into a single clean text string.
+ * Skips empty values so there are never stray or doubled separators.
+ */
+export function joinCardFields(
+  rawFields,
+  indices,
+  { cleanFn = cleanAnkiHtml, separator = '\n\n', includeLabels = false, fieldNames = [] } = {}
+) {
+  if (!Array.isArray(rawFields) || !Array.isArray(indices) || indices.length === 0) return '';
+  const parts = [];
+  for (const idx of indices) {
+    const raw = rawFields[idx] ?? '';
+    const text = (cleanFn ? cleanFn(raw) : String(raw)).trim();
+    if (!text) continue;
+    if (includeLabels && fieldNames[idx]) {
+      parts.push(`${fieldNames[idx]}: ${text}`);
+    } else {
+      parts.push(text);
+    }
+  }
+  return parts.join(separator);
 }

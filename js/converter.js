@@ -2,7 +2,7 @@ import { DEFAULT_INTERVALS_MS, mapDaysToStage, parseDuration, formatDuration, va
 import { buildBackupPayload, serializeTsv, deliverFile } from './backup.js';
 import { cleanAnkiHtml } from './importer.js';
 import { openDB, getSettings, createDeck, bulkPutCards, generateId } from './db.js';
-import { guessAnkiFields, getFieldSamples } from './ankiFields.js';
+import { guessAnkiFields, getFieldSamples, joinCardFields, FIELD_SEPARATORS } from './ankiFields.js';
 import { esc, showToast, sanitizeFilename } from './ui/helpers.js';
 
 const CDN = {
@@ -191,7 +191,18 @@ function readAnkiDatabase(db, fallbackDeckName) {
   };
 }
 
-function buildConvertedDeck({ notes, frontIdx, backIdx, extraBackIdx = -1, cleanHtml, mapIntervals, intervals, deckName }) {
+function buildConvertedDeck({
+  notes,
+  frontIndices,
+  backIndices,
+  fieldNames = [],
+  separator = '\n\n',
+  includeLabels = false,
+  cleanHtml,
+  mapIntervals,
+  intervals,
+  deckName,
+}) {
   const now = Date.now();
   const deckId = `deck_anki_${now.toString(36)}`;
   const deck = {
@@ -205,20 +216,14 @@ function buildConvertedDeck({ notes, frontIdx, backIdx, extraBackIdx = -1, clean
     updatedAt: now,
   };
 
+  const cleanFn = cleanHtml ? cleanAnkiHtml : null;
+  const joinOpts = { cleanFn, separator, includeLabels, fieldNames };
+
   const cards = [];
   for (let i = 0; i < notes.length; i++) {
     const n = notes[i];
-    const rawFront = n.fields[frontIdx] ?? '';
-    const rawBack = n.fields[backIdx] ?? '';
-    const front = (cleanHtml ? cleanAnkiHtml(rawFront) : rawFront).trim();
-    let back = (cleanHtml ? cleanAnkiHtml(rawBack) : rawBack).trim();
-    if (extraBackIdx >= 0 && extraBackIdx !== frontIdx && extraBackIdx !== backIdx) {
-      const rawExtra = n.fields[extraBackIdx] ?? '';
-      const extra = (cleanHtml ? cleanAnkiHtml(rawExtra) : rawExtra).trim();
-      if (extra) {
-        back = back ? `${back}\n\n${extra}` : extra;
-      }
-    }
+    const front = joinCardFields(n.fields, frontIndices, joinOpts);
+    const back = joinCardFields(n.fields, backIndices, joinOpts);
     if (!front && !back) continue;
 
     let status = 'new';
@@ -343,13 +348,23 @@ function initUI() {
     const auto = guessAnkiFields(m.notes, m.fieldNames, m.templates, cleanAnkiHtml);
     const samples = getFieldSamples(m.notes, m.fieldNames.length, cleanAnkiHtml);
 
-    const fieldOpts = m.fieldNames
-      .map((f, idx) => {
-        const sample = samples[idx];
-        const sampleText = sample ? ` — "${sample}"` : ' — (empty/media)';
-        return `<option value="${idx}">${esc(`${f} (field ${idx + 1})${sampleText}`)}</option>`;
-      })
+    const buildSideState = (selectedIndices) => {
+      const selected = selectedIndices.filter((idx) => idx >= 0 && idx < m.fieldNames.length);
+      const selectedSet = new Set(selected);
+      const rows = selected.map((idx) => ({ idx, checked: true }));
+      for (let i = 0; i < m.fieldNames.length; i++) {
+        if (!selectedSet.has(i)) rows.push({ idx: i, checked: false });
+      }
+      return rows;
+    };
+
+    const frontState = buildSideState(auto.frontIndices);
+    const backState = buildSideState(auto.backIndices);
+
+    const sepOptionsHtml = Object.entries(FIELD_SEPARATORS)
+      .map(([key, info]) => `<option value="${esc(key)}" ${key === 'blank' ? 'selected' : ''}>${esc(info.label)}</option>`)
       .join('');
+
     const defaultDeckName =
       m.deckNames.length === 1 ? m.deckNames[0] : m.fallbackDeckName;
 
@@ -363,22 +378,27 @@ function initUI() {
         <label for="conv-deck-name">Output deck name</label>
         <input id="conv-deck-name" class="input" type="text" value="${esc(defaultDeckName)}">
       </div>
-      <div class="grid-2">
-        <div class="field">
-          <label for="conv-front">Front field</label>
-          <select id="conv-front" class="select">${fieldOpts}</select>
+      <div class="grid-2" style="gap:14px; margin-bottom:12px;">
+        <div>
+          <label class="field-picker-heading">Front fields</label>
+          <div class="field-picker-list" id="front-fields-list"></div>
         </div>
-        <div class="field">
-          <label for="conv-back">Back field</label>
-          <select id="conv-back" class="select">${fieldOpts}</select>
+        <div>
+          <label class="field-picker-heading">Back fields</label>
+          <div class="field-picker-list" id="back-fields-list"></div>
         </div>
       </div>
-      <div class="field">
-        <label for="conv-extra-back">Extra back field (optional)</label>
-        <select id="conv-extra-back" class="select">
-          <option value="-1">None</option>
-          ${fieldOpts}
-        </select>
+      <div class="grid-2">
+        <div class="field">
+          <label for="conv-separator">Field separator</label>
+          <select id="conv-separator" class="select">${sepOptionsHtml}</select>
+        </div>
+        <div class="field" style="display:flex; align-items:flex-end;">
+          <label class="checkbox-row" style="margin-bottom:9px;">
+            <input type="checkbox" id="conv-include-labels">
+            <span>Include field names</span>
+          </label>
+        </div>
       </div>
       <label class="checkbox-row">
         <input type="checkbox" id="conv-clean-html" checked>
@@ -401,11 +421,58 @@ function initUI() {
       <div id="direct-import-status" style="margin-top:10px;"></div>
     `;
 
-    const frontSel = optionsPanel.querySelector('#conv-front');
-    const backSel = optionsPanel.querySelector('#conv-back');
-    const extraBackSel = optionsPanel.querySelector('#conv-extra-back');
-    frontSel.value = String(auto.frontIdx);
-    backSel.value = String(auto.backIdx);
+    const renderFieldPicker = (listEl, state) => {
+      listEl.innerHTML = state
+        .map((item, pos) => {
+          const name = m.fieldNames[item.idx] || `Field ${item.idx + 1}`;
+          const sample = samples[item.idx];
+          const sampleText = sample ? `"${sample}"` : '(empty/media)';
+          return `
+            <div class="field-picker-row ${item.checked ? 'checked' : ''}">
+              <label class="field-picker-main">
+                <input type="checkbox" data-pos="${pos}" ${item.checked ? 'checked' : ''}>
+                <span class="field-picker-text">
+                  <span class="field-picker-name">${esc(name)}</span>
+                  <span class="field-picker-sample">${esc(sampleText)}</span>
+                </span>
+              </label>
+              <div class="field-move-btns">
+                <button type="button" class="btn btn-sm btn-ghost" data-move="-1" data-pos="${pos}" ${pos === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-move="1" data-pos="${pos}" ${pos === state.length - 1 ? 'disabled' : ''} aria-label="Move down">↓</button>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+
+      listEl.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        cb.addEventListener('change', () => {
+          const pos = Number(cb.dataset.pos);
+          state[pos].checked = cb.checked;
+          cb.closest('.field-picker-row')?.classList.toggle('checked', cb.checked);
+          updatePreview();
+        });
+      });
+
+      listEl.querySelectorAll('button[data-move]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const pos = Number(btn.dataset.pos);
+          const dir = Number(btn.dataset.move);
+          const target = pos + dir;
+          if (target < 0 || target >= state.length) return;
+          const tmp = state[pos];
+          state[pos] = state[target];
+          state[target] = tmp;
+          renderFieldPicker(listEl, state);
+          updatePreview();
+        });
+      });
+    };
+
+    const frontListEl = optionsPanel.querySelector('#front-fields-list');
+    const backListEl = optionsPanel.querySelector('#back-fields-list');
+    renderFieldPicker(frontListEl, frontState);
+    renderFieldPicker(backListEl, backState);
 
     const getParams = () => {
       const ladderStr = optionsPanel.querySelector('#conv-ladder-str').value;
@@ -415,24 +482,38 @@ function initUI() {
         .filter((v) => v !== null);
       const ivCheck = validateIntervals(rawMs.length > 0 ? rawMs : [...DEFAULT_INTERVALS_MS]);
       const intervals = ivCheck.ok ? ivCheck.intervals : [...DEFAULT_INTERVALS_MS];
+      const sepKey = optionsPanel.querySelector('#conv-separator').value;
+      const separator = FIELD_SEPARATORS[sepKey]?.value ?? '\n\n';
 
       return {
         deckName: optionsPanel.querySelector('#conv-deck-name').value.trim() || m.fallbackDeckName,
-        frontIdx: Number(frontSel.value),
-        backIdx: Number(backSel.value),
-        extraBackIdx: Number(extraBackSel.value),
+        frontIndices: frontState.filter((r) => r.checked).map((r) => r.idx),
+        backIndices: backState.filter((r) => r.checked).map((r) => r.idx),
+        fieldNames: m.fieldNames,
+        separator,
+        includeLabels: optionsPanel.querySelector('#conv-include-labels').checked,
         cleanHtml: optionsPanel.querySelector('#conv-clean-html').checked,
         mapIntervals: optionsPanel.querySelector('#conv-map-ivl').checked,
         intervals,
       };
     };
 
+    const ensureSelectionValid = (p) => {
+      if (p.frontIndices.length === 0 || p.backIndices.length === 0) {
+        throw new Error('Select at least one Front field and one Back field.');
+      }
+    };
+
     const updatePreview = () => {
       const p = getParams();
-      const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
-      const sample = cards.slice(0, 10);
       const previewWrap = optionsPanel.querySelector('#inline-preview-wrap');
       previewPanel.classList.add('hidden');
+      if (p.frontIndices.length === 0 || p.backIndices.length === 0) {
+        previewWrap.innerHTML = `<div class="banner banner-warning" style="margin:0;">Select at least one Front field and one Back field to preview cards.</div>`;
+        return;
+      }
+      const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
+      const sample = cards.slice(0, 10);
       previewWrap.innerHTML = `
         <div class="panel-header" style="margin-bottom:6px;">
           <h3 class="panel-title" style="font-size:0.95rem;">3. Preview Cards</h3>
@@ -459,10 +540,10 @@ function initUI() {
       `;
     };
 
-    ['#conv-deck-name', '#conv-front', '#conv-back', '#conv-extra-back', '#conv-clean-html', '#conv-map-ivl', '#conv-ladder-str'].forEach(
+    ['#conv-deck-name', '#conv-separator', '#conv-include-labels', '#conv-clean-html', '#conv-map-ivl', '#conv-ladder-str'].forEach(
       (sel) => optionsPanel.querySelector(sel).addEventListener('input', updatePreview)
     );
-    optionsPanel.querySelectorAll('select, input[type="checkbox"]').forEach((el) =>
+    optionsPanel.querySelectorAll('#conv-separator, #conv-include-labels, #conv-clean-html, #conv-map-ivl').forEach((el) =>
       el.addEventListener('change', updatePreview)
     );
 
@@ -474,6 +555,7 @@ function initUI() {
       statusBox.innerHTML = '';
       try {
         const p = getParams();
+        ensureSelectionValid(p);
         const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
         if (cards.length === 0) throw new Error('No non-empty cards to import.');
         await openDB();
@@ -500,32 +582,42 @@ function initUI() {
     });
 
     optionsPanel.querySelector('#download-json-btn').addEventListener('click', async () => {
-      const p = getParams();
-      const { deck, cards } = buildConvertedDeck({ notes: m.notes, ...p });
-      const payload = buildBackupPayload({
-        settings: {
-          intervals: p.intervals,
-          dailyNewLimit: 20,
-          theme: 'system',
-          lastBackupAt: null,
-          backupReminderDays: 14,
-        },
-        decks: [deck],
-        cards,
-        reviews: [],
-      });
-      const filename = `${sanitizeFilename(p.deckName)}.ankiclone.json`;
-      await deliverFile(JSON.stringify(payload, null, 2), filename, 'application/json');
-      showToast(`Exported ${cards.length.toLocaleString()} cards to JSON.`, 'success');
+      try {
+        const p = getParams();
+        ensureSelectionValid(p);
+        const { deck, cards } = buildConvertedDeck({ notes: m.notes, ...p });
+        const payload = buildBackupPayload({
+          settings: {
+            intervals: p.intervals,
+            dailyNewLimit: 20,
+            theme: 'system',
+            lastBackupAt: null,
+            backupReminderDays: 14,
+          },
+          decks: [deck],
+          cards,
+          reviews: [],
+        });
+        const filename = `${sanitizeFilename(p.deckName)}.ankiclone.json`;
+        await deliverFile(JSON.stringify(payload, null, 2), filename, 'application/json');
+        showToast(`Exported ${cards.length.toLocaleString()} cards to JSON.`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error', 3500);
+      }
     });
 
     optionsPanel.querySelector('#download-tsv-btn').addEventListener('click', async () => {
-      const p = getParams();
-      const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
-      const tsv = serializeTsv(cards);
-      const filename = `${sanitizeFilename(p.deckName)}.tsv`;
-      await deliverFile(tsv, filename, 'text/tab-separated-values;charset=utf-8');
-      showToast(`Exported ${cards.length.toLocaleString()} cards to TSV.`, 'success');
+      try {
+        const p = getParams();
+        ensureSelectionValid(p);
+        const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
+        const tsv = serializeTsv(cards);
+        const filename = `${sanitizeFilename(p.deckName)}.tsv`;
+        await deliverFile(tsv, filename, 'text/tab-separated-values;charset=utf-8');
+        showToast(`Exported ${cards.length.toLocaleString()} cards to TSV.`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error', 3500);
+      }
     });
 
     updatePreview();

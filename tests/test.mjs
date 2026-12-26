@@ -39,6 +39,7 @@ import {
 import { convertApkgBuffer } from '../tools/convert_apkg.mjs';
 import { guessAnkiFields, joinCardFields } from '../js/ankiFields.js';
 import { isNewerBuildAvailable } from '../js/updater.js';
+import { createStudySession } from '../js/ui/study.js';
 
 // ─── 1. Duration Parsing & Formatting ────────────────────────────────────────
 
@@ -657,4 +658,236 @@ test('validateBackup validates optional reverseMode boolean on decks', () => {
   assert.equal(validateBackup(base).ok, true);
   assert.equal(validateBackup({ ...base, decks: [{ id: 'd1', name: 'Spanish', reverseMode: false }] }).ok, true);
   assert.equal(validateBackup({ ...base, decks: [{ id: 'd1', name: 'Spanish', reverseMode: 'yes' }] }).ok, false);
+});
+
+// ─── 10. Study Session Active Card Pinning Regression Tests ──────────────────
+
+function makeStudyFixture(nowStart) {
+  let now = nowStart;
+  const recorded = [];
+  const undone = [];
+  const deck = {
+    id: 'd1',
+    name: 'Test Deck',
+    dailyNewLimit: 5,
+    newIntroducedDate: null,
+    newIntroducedCount: 0,
+    reverseMode: false,
+  };
+  const settings = {
+    intervals: [...DEFAULT_INTERVALS_MS],
+    dailyNewLimit: 5,
+  };
+
+  return {
+    getNow: () => now,
+    setNow: (t) => {
+      now = t;
+    },
+    deck,
+    settings,
+    recorded,
+    undone,
+    makeSession(cards, overrides = {}) {
+      return createStudySession({
+        deck: { ...deck },
+        cards: cards.map((c) => ({ ...c })),
+        settings,
+        nowFn: () => now,
+        persistReview: async (updatedCard, reviewRecord, deckNewUpdate) => {
+          recorded.push({ updatedCard, reviewRecord, deckNewUpdate });
+          if (deckNewUpdate) {
+            return {
+              ...deck,
+              newIntroducedDate: deckNewUpdate.newIntroducedDate,
+              newIntroducedCount: deckNewUpdate.newIntroducedCount,
+            };
+          }
+          return null;
+        },
+        persistUndo: async (prevCard, reviewId, prevDeckState) => {
+          undone.push({ prevCard, reviewId, prevDeckState });
+          if (prevDeckState) {
+            return {
+              ...deck,
+              newIntroducedDate: prevDeckState.newIntroducedDate,
+              newIntroducedCount: prevDeckState.newIntroducedCount,
+            };
+          }
+          return null;
+        },
+        persistUpdateCard: async (cardId, patch) => {
+          const found = cards.find((c) => c.id === cardId);
+          return { ...found, ...patch };
+        },
+        persistDeleteCard: async () => {},
+        persistUpdateDeck: async (_deckId, patch) => ({ ...deck, ...patch }),
+        ...overrides,
+      });
+    },
+  };
+}
+
+test('card becoming due between displaying question and revealing answer keeps active card pinned', () => {
+  const t0 = 1_766_700_000_000;
+  const fx = makeStudyFixture(t0);
+  const cards = [
+    { id: 'A', deckId: 'd1', front: 'alpha', back: '1', status: 'new', stage: 0, dueAt: null, createdAt: 1 },
+    { id: 'B', deckId: 'd1', front: 'beta', back: '2', status: 'learning', stage: 0, dueAt: t0 + 5_000, createdAt: 2 },
+  ];
+
+  const session = fx.makeSession(cards);
+
+  // Initially B is not due yet, so new card A is displayed
+  const s1 = session.getState();
+  assert.equal(s1.activeCard.id, 'A');
+  assert.equal(s1.revealed, false);
+  assert.equal(s1.q.dueCount, 0);
+
+  // Advance clock so B becomes due while user is reading A's question
+  fx.setNow(t0 + 10_000);
+  assert.equal(session.reveal(), true);
+
+  // Queue count updates to show B is due, but active card remains A
+  const s2 = session.getState();
+  assert.equal(s2.activeCard.id, 'A');
+  assert.equal(s2.revealed, true);
+  assert.equal(s2.q.dueCount, 1);
+});
+
+test('card becoming due between revealing answer and submitting rating records against original card and prioritizes due card next', async () => {
+  const t0 = 1_766_700_000_000;
+  const fx = makeStudyFixture(t0);
+  const cards = [
+    { id: 'A', deckId: 'd1', front: 'alpha', back: '1', status: 'new', stage: 0, dueAt: null, createdAt: 1 },
+    { id: 'B', deckId: 'd1', front: 'beta', back: '2', status: 'learning', stage: 0, dueAt: t0 + 5_000, createdAt: 2 },
+  ];
+
+  const session = fx.makeSession(cards);
+  assert.equal(session.getState().activeCard.id, 'A');
+  assert.equal(session.reveal(), true);
+
+  // Advance clock so B becomes due after reveal, before rating
+  fx.setNow(t0 + 10_000);
+  const res = await session.rate(1);
+
+  assert.equal(res.reviewRecord.cardId, 'A');
+  assert.equal(fx.recorded.length, 1);
+  assert.equal(fx.recorded[0].reviewRecord.cardId, 'A');
+
+  // Next card selected must prioritize newly due card B
+  const sNext = session.getState();
+  assert.equal(sNext.activeCard.id, 'B');
+  assert.equal(sNext.revealed, false);
+  assert.equal(sNext.sessionCount, 1);
+});
+
+test('repeated rating clicks while persisting only record once, and failed persist keeps active card pinned and revealed', async () => {
+  const t0 = 1_766_700_000_000;
+  const fx = makeStudyFixture(t0);
+  const cards = [
+    { id: 'A', deckId: 'd1', front: 'alpha', back: '1', status: 'learning', stage: 1, dueAt: t0 - 1_000, createdAt: 1 },
+    { id: 'B', deckId: 'd1', front: 'beta', back: '2', status: 'learning', stage: 1, dueAt: t0 - 500, createdAt: 2 },
+  ];
+
+  let resolvePersist;
+  const pendingPromise = new Promise((resolve) => {
+    resolvePersist = resolve;
+  });
+  let persistCalls = 0;
+
+  const session = fx.makeSession(cards, {
+    persistReview: async () => {
+      persistCalls++;
+      await pendingPromise;
+      return null;
+    },
+  });
+
+  assert.equal(session.getState().activeCard.id, 'A');
+  assert.equal(session.reveal(), true);
+
+  const p1 = session.rate(1);
+  const p2 = session.rate(2); // repeated click while in flight
+  assert.equal(await p2, null);
+  assert.equal(session.isBusy(), true);
+
+  resolvePersist();
+  const r1 = await p1;
+  assert.equal(r1.reviewRecord.cardId, 'A');
+  assert.equal(persistCalls, 1);
+  assert.equal(session.isBusy(), false);
+  assert.equal(session.getState().activeCard.id, 'B');
+
+  // Failed persist keeps card pinned and revealed
+  const failSession = fx.makeSession(cards, {
+    persistReview: async () => {
+      throw new Error('disk full');
+    },
+  });
+  assert.equal(failSession.getState().activeCard.id, 'A');
+  assert.equal(failSession.reveal(), true);
+  await assert.rejects(() => failSession.rate(1), /disk full/);
+  const afterFail = failSession.getState();
+  assert.equal(afterFail.activeCard.id, 'A');
+  assert.equal(afterFail.revealed, true);
+  assert.equal(afterFail.sessionCount, 0);
+});
+
+test('undo, study early, edit, reverse mode, and delete handle pinned active card cleanly', async () => {
+  const t0 = 1_766_700_000_000;
+  const fx = makeStudyFixture(t0);
+  const cards = [
+    { id: 'A', deckId: 'd1', front: 'alpha', back: '1', status: 'learning', stage: 0, dueAt: t0 + 30_000, createdAt: 1 },
+    { id: 'B', deckId: 'd1', front: 'beta', back: '2', status: 'learning', stage: 0, dueAt: t0 + 60_000, createdAt: 2 },
+  ];
+
+  const session = fx.makeSession(cards);
+
+  // Neither card is due yet
+  assert.equal(session.getState().activeCard, null);
+
+  // Study early pins A
+  assert.equal(session.studyEarly(), true);
+  let state = session.getState();
+  assert.equal(state.activeCard.id, 'A');
+  assert.equal(state.isEarly, true);
+
+  // B becomes due earlier than A? Even if we jump past B's dueAt, A stays pinned!
+  fx.setNow(t0 + 65_000);
+  assert.equal(session.reveal(), true);
+  state = session.getState();
+  assert.equal(state.activeCard.id, 'A');
+  assert.equal(state.isEarly, true);
+
+  // Edit and reverse mode preserve activeCardId
+  await session.editCard('A', { front: 'alpha-edited', back: '1-edited' });
+  state = session.getState();
+  assert.equal(state.activeCard.id, 'A');
+  assert.equal(state.activeCard.front, 'alpha-edited');
+  assert.equal(state.revealed, true);
+
+  await session.toggleReverseMode();
+  state = session.getState();
+  assert.equal(state.activeCard.id, 'A');
+  assert.equal(state.deck.reverseMode, true);
+  assert.equal(state.revealed, false);
+
+  // Rate A, then undo pins A back as active (with early flag preserved)
+  assert.equal(session.reveal(), true);
+  const rated = await session.rate(1);
+  assert.equal(rated.reviewRecord.cardId, 'A');
+  assert.equal(session.getState().activeCard.id, 'B');
+
+  await session.undo();
+  state = session.getState();
+  assert.equal(state.activeCard.id, 'A');
+  assert.equal(state.isEarly, true);
+  assert.equal(state.revealed, false);
+
+  // Deleting active card A unpins and advances to due card B
+  await session.deleteCard('A');
+  state = session.getState();
+  assert.equal(state.activeCard.id, 'B');
+  assert.equal(state.isEarly, false);
 });

@@ -50,53 +50,98 @@ export function renderCardSideHtml(text, isQuestion = false) {
   return `<div class="flashcard-back multiline">${htmlParts.join('')}</div>`;
 }
 
-export async function renderStudyView(container, ctx, deckId) {
-  let deck = await getDeck(deckId);
-  if (!deck) {
-    showToast('Deck not found.', 'error');
-    ctx.navigate('decks');
-    return () => {};
-  }
-
-  const settings = await getSettings();
-  let cards = await listCardsByDeck(deckId);
-  let extraNewAllowed = 0;
-  let forceStudyEarlyCardId = null;
+/**
+ * Pure study session state controller that pins the active card ID for the
+ * duration of each review so newly due cards cannot hijack reveal/rating.
+ */
+export function createStudySession({
+  deck: initialDeck,
+  cards: initialCards,
+  settings,
+  nowFn = () => Date.now(),
+  persistReview,
+  persistUndo,
+  persistUpdateCard,
+  persistDeleteCard,
+  persistUpdateDeck,
+}) {
+  let deck = initialDeck;
+  let cards = initialCards;
+  let activeCardId = null;
+  let activeCardIsEarly = false;
   let revealed = false;
+  let isSubmitting = false;
+  let extraNewAllowed = 0;
   let lastAction = null;
   let sessionCount = 0;
-  let countdownTimer = null;
-  let destroyed = false;
 
-  const clearTimer = () => {
-    if (countdownTimer) {
-      clearInterval(countdownTimer);
-      countdownTimer = null;
-    }
-  };
-
-  function getActiveCardAndQueue(now) {
-    const q = selectNextCard(cards, deck, settings.dailyNewLimit, now, extraNewAllowed);
-    if (q.card) {
-      forceStudyEarlyCardId = null;
-      return { q, activeCard: q.card, isEarly: false };
-    }
-    if (forceStudyEarlyCardId) {
-      const early = cards.find((c) => c.id === forceStudyEarlyCardId) || null;
-      if (early) {
-        return { q, activeCard: early, isEarly: true };
-      }
-      forceStudyEarlyCardId = null;
-    }
-    return { q, activeCard: null, isEarly: false };
+  function findCardById(cardId) {
+    if (cardId === null || cardId === undefined) return null;
+    return cards.find((c) => c.id === cardId) || null;
   }
 
-  async function applyRating(delta) {
-    const now = Date.now();
-    const { activeCard } = getActiveCardAndQueue(now);
-    if (!activeCard || !revealed) return;
+  function clearActiveCard() {
+    activeCardId = null;
+    activeCardIsEarly = false;
+    revealed = false;
+  }
 
+  function getActiveCard() {
+    const card = findCardById(activeCardId);
+    if (!card && activeCardId !== null) {
+      clearActiveCard();
+    }
+    return card;
+  }
+
+  function getQueue(now = nowFn()) {
+    return selectNextCard(cards, deck, settings.dailyNewLimit, now, extraNewAllowed);
+  }
+
+  function getState() {
+    const now = nowFn();
+    const q = getQueue(now);
+
+    let activeCard = findCardById(activeCardId);
+    if (activeCardId !== null && !activeCard) {
+      clearActiveCard();
+    }
+
+    if (activeCardId === null && q.card) {
+      activeCardId = q.card.id;
+      activeCardIsEarly = false;
+      revealed = false;
+      activeCard = q.card;
+    }
+
+    return {
+      now,
+      q,
+      activeCard,
+      isEarly: activeCardIsEarly,
+      revealed,
+      isSubmitting,
+      lastAction,
+      sessionCount,
+      deck,
+      cards,
+    };
+  }
+
+  function reveal() {
+    if (isSubmitting || revealed || !getActiveCard()) return false;
+    revealed = true;
+    return true;
+  }
+
+  async function rate(delta) {
+    if (isSubmitting || !revealed) return null;
+    const activeCard = getActiveCard();
+    if (!activeCard) return null;
+
+    const now = nowFn();
     const prevCard = { ...activeCard };
+    const prevWasEarly = activeCardIsEarly;
     const prevDeckState = {
       deckId: deck.id,
       newIntroducedDate: deck.newIntroducedDate ?? null,
@@ -116,36 +161,202 @@ export async function renderStudyView(container, ctx, deckId) {
       };
     }
 
-    const updatedDeck = await recordReview(updatedCard, reviewRecord, deckNewUpdate);
-    if (updatedDeck) deck = updatedDeck;
+    isSubmitting = true;
+    try {
+      const updatedDeck = await persistReview(updatedCard, reviewRecord, deckNewUpdate);
+      if (updatedDeck) deck = updatedDeck;
 
-    const idx = cards.findIndex((c) => c.id === updatedCard.id);
-    if (idx !== -1) cards[idx] = updatedCard;
+      const idx = cards.findIndex((c) => c.id === updatedCard.id);
+      if (idx !== -1) cards[idx] = updatedCard;
 
-    lastAction = {
-      previousCard: prevCard,
-      reviewId: reviewRecord.id,
-      previousDeckNewState: deckNewUpdate ? prevDeckState : null,
-      newCardId: updatedCard.id,
-    };
-    sessionCount++;
-    forceStudyEarlyCardId = null;
-    revealed = false;
-    draw();
+      lastAction = {
+        previousCard: prevCard,
+        previousWasEarly: prevWasEarly,
+        reviewId: reviewRecord.id,
+        previousDeckNewState: deckNewUpdate ? prevDeckState : null,
+        newCardId: updatedCard.id,
+      };
+      sessionCount++;
+      clearActiveCard();
+      return { updatedCard, reviewRecord };
+    } finally {
+      isSubmitting = false;
+    }
+  }
+
+  async function undo() {
+    if (isSubmitting || !lastAction) return null;
+    const action = lastAction;
+
+    isSubmitting = true;
+    try {
+      const restoredDeck = await persistUndo(
+        action.previousCard,
+        action.reviewId,
+        action.previousDeckNewState
+      );
+      lastAction = null;
+      if (restoredDeck) deck = restoredDeck;
+      const idx = cards.findIndex((c) => c.id === action.previousCard.id);
+      if (idx !== -1) cards[idx] = action.previousCard;
+      if (sessionCount > 0) sessionCount--;
+      activeCardId = action.previousCard.id;
+      activeCardIsEarly = Boolean(action.previousWasEarly);
+      revealed = false;
+      return action.previousCard;
+    } finally {
+      isSubmitting = false;
+    }
+  }
+
+  function studyEarly() {
+    if (isSubmitting || getActiveCard()) return false;
+    const q = getQueue(nowFn());
+    if (q.card) {
+      activeCardId = q.card.id;
+      activeCardIsEarly = false;
+      revealed = false;
+      return true;
+    }
+    if (q.nextUpcomingCard) {
+      activeCardId = q.nextUpcomingCard.id;
+      activeCardIsEarly = true;
+      revealed = false;
+      return true;
+    }
+    return false;
+  }
+
+  function addMoreNewCards() {
+    if (isSubmitting) return false;
+    const q = getQueue(nowFn());
+    const batchStep = q.dailyLimit > 0 ? q.dailyLimit : 5;
+    extraNewAllowed += batchStep;
+    return true;
+  }
+
+  async function editCard(cardId, { front, back }) {
+    if (isSubmitting) return null;
+    isSubmitting = true;
+    try {
+      const updated = await persistUpdateCard(cardId, { front, back });
+      const idx = cards.findIndex((c) => c.id === cardId);
+      if (idx !== -1) cards[idx] = updated;
+      return updated;
+    } finally {
+      isSubmitting = false;
+    }
+  }
+
+  async function removeCard(cardId) {
+    if (isSubmitting) return false;
+    isSubmitting = true;
+    try {
+      await persistDeleteCard(cardId);
+      cards = cards.filter((c) => c.id !== cardId);
+      if (lastAction && lastAction.newCardId === cardId) lastAction = null;
+      if (activeCardId === cardId) {
+        clearActiveCard();
+      }
+      return true;
+    } finally {
+      isSubmitting = false;
+    }
+  }
+
+  async function toggleReverseMode() {
+    if (isSubmitting) return null;
+    isSubmitting = true;
+    try {
+      const next = !deck.reverseMode;
+      const updatedDeck = await persistUpdateDeck(deck.id, { reverseMode: next });
+      deck = updatedDeck || { ...deck, reverseMode: next };
+      revealed = false;
+      return Boolean(deck.reverseMode);
+    } finally {
+      isSubmitting = false;
+    }
+  }
+
+  return {
+    getState,
+    getActiveCard,
+    reveal,
+    rate,
+    undo,
+    studyEarly,
+    addMoreNewCards,
+    editCard,
+    deleteCard: removeCard,
+    toggleReverseMode,
+    isBusy: () => isSubmitting,
+    isRevealed: () => revealed,
+    canUndo: () => Boolean(lastAction),
+    getDeck: () => deck,
+  };
+}
+
+export async function renderStudyView(container, ctx, deckId) {
+  const initialDeck = await getDeck(deckId);
+  if (!initialDeck) {
+    showToast('Deck not found.', 'error');
+    ctx.navigate('decks');
+    return () => {};
+  }
+
+  const settings = await getSettings();
+  const initialCards = await listCardsByDeck(deckId);
+  const session = createStudySession({
+    deck: initialDeck,
+    cards: initialCards,
+    settings,
+    persistReview: recordReview,
+    persistUndo: undoReview,
+    persistUpdateCard: updateCard,
+    persistDeleteCard: deleteCard,
+    persistUpdateDeck: updateDeck,
+  });
+
+  let countdownTimer = null;
+  let destroyed = false;
+
+  const clearTimer = () => {
+    if (countdownTimer) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+  };
+
+  async function applyRating(delta) {
+    if (destroyed || session.isBusy() || !session.isRevealed() || !session.getActiveCard()) return;
+
+    container.querySelectorAll('.rate-btn').forEach((btn) => {
+      btn.disabled = true;
+    });
+
+    try {
+      const res = await session.rate(delta);
+      if (destroyed || !res) return;
+      draw();
+    } catch (err) {
+      if (destroyed) return;
+      showToast(`Failed to save review: ${err.message}`, 'error');
+      draw();
+    }
   }
 
   async function performUndo() {
-    if (!lastAction) return;
-    const action = lastAction;
-    lastAction = null;
-    const restoredDeck = await undoReview(action.previousCard, action.reviewId, action.previousDeckNewState);
-    if (restoredDeck) deck = restoredDeck;
-    const idx = cards.findIndex((c) => c.id === action.previousCard.id);
-    if (idx !== -1) cards[idx] = action.previousCard;
-    if (sessionCount > 0) sessionCount--;
-    revealed = false;
-    showToast('Undid last review.');
-    draw();
+    if (destroyed || session.isBusy() || !session.canUndo()) return;
+    try {
+      const restored = await session.undo();
+      if (destroyed || !restored) return;
+      showToast('Undid last review.');
+      draw();
+    } catch (err) {
+      if (destroyed) return;
+      showToast(`Undo failed: ${err.message}`, 'error');
+      draw();
+    }
   }
 
   function openEditCurrentModal(card) {
@@ -182,54 +393,58 @@ export async function renderStudyView(container, ctx, deckId) {
             confirmText: 'Delete',
             danger: true,
           });
-          if (!ok) return;
-          await deleteCard(card.id);
-          cards = cards.filter((c) => c.id !== card.id);
-          if (lastAction && lastAction.newCardId === card.id) lastAction = null;
-          revealed = false;
-          close();
-          showToast('Card deleted.');
-          draw();
+          if (!ok || destroyed) return;
+          try {
+            const removed = await session.deleteCard(card.id);
+            if (!removed || destroyed) return;
+            close();
+            showToast('Card deleted.');
+            draw();
+          } catch (err) {
+            if (!destroyed) showToast(`Delete failed: ${err.message}`, 'error');
+          }
         });
         box.querySelector('#edit-study-card-form').addEventListener('submit', async (e) => {
           e.preventDefault();
           const front = box.querySelector('#sc-front').value.trim();
           const back = box.querySelector('#sc-back').value.trim();
-          if (!front || !back) return;
-          const updated = await updateCard(card.id, { front, back });
-          const idx = cards.findIndex((c) => c.id === card.id);
-          if (idx !== -1) cards[idx] = updated;
-          close();
-          showToast('Card updated.', 'success');
-          draw();
+          if (!front || !back || destroyed) return;
+          try {
+            const updated = await session.editCard(card.id, { front, back });
+            if (!updated || destroyed) return;
+            close();
+            showToast('Card updated.', 'success');
+            draw();
+          } catch (err) {
+            if (!destroyed) showToast(`Update failed: ${err.message}`, 'error');
+          }
         });
       },
     });
   }
 
   function onKeyDown(e) {
-    if (destroyed) return;
+    if (destroyed || session.isBusy()) return;
     const modalOpen = !document.getElementById('modal-root')?.classList.contains('hidden');
     if (modalOpen) return;
     if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
 
-    const { activeCard } = getActiveCardAndQueue(Date.now());
+    const activeCard = session.getActiveCard();
     if (!activeCard) {
-      if ((e.key === 'z' || e.key === 'Z') && lastAction) {
+      if ((e.key === 'z' || e.key === 'Z') && session.canUndo()) {
         e.preventDefault();
         performUndo();
       }
       return;
     }
 
-    if (!revealed && (e.code === 'Space' || e.key === 'Enter')) {
+    if (!session.isRevealed() && (e.code === 'Space' || e.key === 'Enter')) {
       e.preventDefault();
-      revealed = true;
-      draw();
+      if (session.reveal()) draw();
       return;
     }
 
-    if (revealed) {
+    if (session.isRevealed()) {
       const map = { '1': -2, '2': -1, '3': 0, '4': 1, '5': 2 };
       if (Object.prototype.hasOwnProperty.call(map, e.key)) {
         e.preventDefault();
@@ -247,19 +462,23 @@ export async function renderStudyView(container, ctx, deckId) {
   document.addEventListener('keydown', onKeyDown);
 
   async function toggleReverseMode() {
-    const next = !deck.reverseMode;
-    deck = await updateDeck(deck.id, { reverseMode: next });
-    revealed = false;
-    showToast(next ? 'Reverse mode ON (Back → Front)' : 'Reverse mode OFF (Front → Back)');
-    draw();
+    if (destroyed || session.isBusy()) return;
+    try {
+      const next = await session.toggleReverseMode();
+      if (destroyed || next === null) return;
+      showToast(next ? 'Reverse mode ON (Back → Front)' : 'Reverse mode OFF (Front → Back)');
+      draw();
+    } catch (err) {
+      if (!destroyed) showToast(`Failed to toggle reverse mode: ${err.message}`, 'error');
+    }
   }
 
   function draw() {
     if (destroyed) return;
     clearTimer();
 
-    const now = Date.now();
-    const { q, activeCard, isEarly } = getActiveCardAndQueue(now);
+    const { now, q, activeCard, isEarly, revealed, isSubmitting, lastAction, sessionCount, deck, cards } =
+      session.getState();
     const isReversed = Boolean(deck.reverseMode);
 
     const topbar = `
@@ -326,16 +545,10 @@ export async function renderStudyView(container, ctx, deckId) {
       container.querySelector('#done-decks-btn')?.addEventListener('click', () => ctx.navigate('decks'));
       container.querySelector('#done-cards-btn')?.addEventListener('click', () => ctx.navigate('cards', { deckId }));
       container.querySelector('#study-more-new')?.addEventListener('click', () => {
-        const batchStep = q.dailyLimit > 0 ? q.dailyLimit : 5;
-        extraNewAllowed += batchStep;
-        draw();
+        if (session.addMoreNewCards()) draw();
       });
       container.querySelector('#study-early-btn')?.addEventListener('click', () => {
-        if (q.nextUpcomingCard) {
-          forceStudyEarlyCardId = q.nextUpcomingCard.id;
-          revealed = false;
-          draw();
-        }
+        if (session.studyEarly()) draw();
       });
 
       if (q.nextDueAt !== null) {
@@ -371,7 +584,7 @@ export async function renderStudyView(container, ctx, deckId) {
           ${previews
             .map(
               (p) => `
-              <button type="button" class="rate-btn ${p.cls}" data-delta="${p.delta}" title="${esc(p.title)} (Key ${p.key})">
+              <button type="button" class="rate-btn ${p.cls}" data-delta="${p.delta}" ${isSubmitting ? 'disabled' : ''} title="${esc(p.title)} (Key ${p.key})">
                 <span class="rate-label">${esc(p.label)}</span>
                 <span class="rate-interval">${esc(p.intervalLabel)}</span>
               </button>
@@ -406,8 +619,7 @@ export async function renderStudyView(container, ctx, deckId) {
       container.querySelector('#flashcard-surface').addEventListener('click', () => {
         const sel = window.getSelection();
         if (sel && sel.toString().length > 0) return;
-        revealed = true;
-        draw();
+        if (session.reveal()) draw();
       });
     } else {
       container.querySelectorAll('.rate-btn').forEach((btn) => {

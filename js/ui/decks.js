@@ -7,19 +7,20 @@ import {
   getSettings,
   exportAllData,
   saveSettings,
+  getTodayReviewStats,
 } from '../db.js';
 import { getDeckStats, formatCountdown } from '../scheduler.js';
 import { buildBackupPayload, deliverFile, formatBackupFilename } from '../backup.js';
 import { esc, openModal, confirmDialog, showToast, formatRelativeDate } from './helpers.js';
 
 export async function renderDecksView(container, ctx) {
-  const [settings, decks, allCards] = await Promise.all([
+  const now = Date.now();
+  const [settings, decks, allCards, todayStats] = await Promise.all([
     getSettings(),
     listDecks(),
     listAllCards(),
+    getTodayReviewStats(now),
   ]);
-
-  const now = Date.now();
   const cardsByDeck = new Map();
   for (const d of decks) cardsByDeck.set(d.id, []);
   for (const c of allCards) {
@@ -74,6 +75,8 @@ export async function renderDecksView(container, ctx) {
           nextDueBadge = `<span class="badge">Next: ${esc(formatCountdown(stats.nextDueAt - now))}</span>`;
         }
 
+        const deckToday = todayStats.byDeck.get(deck.id) || 0;
+
         return `
           <div class="deck-card" data-deck-id="${esc(deck.id)}">
             <div class="deck-top">
@@ -86,6 +89,8 @@ export async function renderDecksView(container, ctx) {
             <div class="deck-stats">
               <span class="badge ${stats.due > 0 ? 'badge-due' : ''}">${stats.due} due</span>
               <span class="badge ${stats.newAvailable > 0 ? 'badge-new' : ''}">${stats.newAvailable} new today${stats.newTotal > stats.newAvailable ? ` (${stats.newTotal} total)` : ''}</span>
+              ${deckToday > 0 ? `<span class="badge badge-ok">${deckToday.toLocaleString()} today</span>` : ''}
+              ${deck.reverseMode ? `<span class="badge">⇄ Reversed</span>` : ''}
               ${stats.due === 0 && stats.newAvailable === 0 && stats.total > 0 ? `<span class="badge badge-ok">Caught up</span>` : ''}
               ${nextDueBadge}
             </div>
@@ -106,7 +111,10 @@ export async function renderDecksView(container, ctx) {
 
   container.innerHTML = `
     <div class="section-heading">
-      <h1>Decks</h1>
+      <div class="btn-row">
+        <h1>Decks</h1>
+        <span class="badge ${todayStats.total > 0 ? 'badge-ok' : ''}">${todayStats.total.toLocaleString()} reviewed today</span>
+      </div>
       <button type="button" class="btn btn-primary btn-sm" id="new-deck-btn">+ New Deck</button>
     </div>
     ${bannerHtml}
@@ -190,6 +198,10 @@ function openDeckModal(existingDeck, settings, onSaved) {
           <label for="deck-limit-input">Daily New Card Limit (leave blank for global: ${settings.dailyNewLimit})</label>
           <input id="deck-limit-input" class="input" type="number" min="0" step="1" placeholder="Global default (${settings.dailyNewLimit})" value="${existingDeck?.dailyNewLimit ?? ''}">
         </div>
+        <label class="checkbox-row">
+          <input id="deck-reverse-input" type="checkbox" ${existingDeck?.reverseMode ? 'checked' : ''}>
+          <span>Reverse mode (show Back first, then Front)</span>
+        </label>
         <div class="modal-actions">
           <button type="button" class="btn" data-cancel>Cancel</button>
           <button type="submit" class="btn btn-primary">${isEdit ? 'Save Changes' : 'Create Deck'}</button>
@@ -208,12 +220,13 @@ function openDeckModal(existingDeck, settings, onSaved) {
         const description = box.querySelector('#deck-desc-input').value.trim();
         const rawLimit = box.querySelector('#deck-limit-input').value.trim();
         const dailyNewLimit = rawLimit === '' ? null : Math.max(0, Math.trunc(Number(rawLimit)));
+        const reverseMode = box.querySelector('#deck-reverse-input').checked;
 
         if (isEdit) {
-          await updateDeck(existingDeck.id, { name, description, dailyNewLimit });
+          await updateDeck(existingDeck.id, { name, description, dailyNewLimit, reverseMode });
           showToast('Deck updated.', 'success');
         } else {
-          await createDeck({ name, description, dailyNewLimit });
+          await createDeck({ name, description, dailyNewLimit, reverseMode });
           showToast(`Created "${name}".`, 'success');
         }
         close();

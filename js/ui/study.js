@@ -6,6 +6,7 @@ import {
   undoReview,
   updateCard,
   deleteCard,
+  updateDeck,
 } from '../db.js';
 import {
   selectNextCard,
@@ -19,10 +20,11 @@ import {
 } from '../scheduler.js';
 import { esc, openModal, confirmDialog, showToast, formatExactTimestamp } from './helpers.js';
 
-export function renderCardBackHtml(backText) {
-  const str = String(backText ?? '');
+export function renderCardSideHtml(text, isQuestion = false) {
+  const str = String(text ?? '');
   if (!str.includes('\n\n') && !str.includes('\n---\n')) {
-    return `<div class="flashcard-back">${esc(str)}</div>`;
+    const cls = isQuestion ? 'flashcard-front' : 'flashcard-back';
+    return `<div class="${cls}">${esc(str)}</div>`;
   }
   const blocks = str
     .split(/\n\n+/)
@@ -244,12 +246,21 @@ export async function renderStudyView(container, ctx, deckId) {
 
   document.addEventListener('keydown', onKeyDown);
 
+  async function toggleReverseMode() {
+    const next = !deck.reverseMode;
+    deck = await updateDeck(deck.id, { reverseMode: next });
+    revealed = false;
+    showToast(next ? 'Reverse mode ON (Back → Front)' : 'Reverse mode OFF (Front → Back)');
+    draw();
+  }
+
   function draw() {
     if (destroyed) return;
     clearTimer();
 
     const now = Date.now();
     const { q, activeCard, isEarly } = getActiveCardAndQueue(now);
+    const isReversed = Boolean(deck.reverseMode);
 
     const topbar = `
       <div class="study-topbar">
@@ -262,6 +273,7 @@ export async function renderStudyView(container, ctx, deckId) {
           </div>
         </div>
         <div class="btn-row" style="gap:4px;">
+          <button type="button" class="btn btn-sm ${isReversed ? 'btn-primary' : 'btn-ghost'}" id="study-reverse" title="Toggle Front ↔ Back">⇄</button>
           <button type="button" class="btn btn-sm btn-ghost" id="study-undo" ${lastAction ? '' : 'disabled'} title="Undo (Z)">Undo</button>
           ${activeCard ? `<button type="button" class="btn btn-sm btn-ghost" id="study-edit" title="Edit card">Edit</button>` : ''}
         </div>
@@ -307,6 +319,7 @@ export async function renderStudyView(container, ctx, deckId) {
 
       container.innerHTML = topbar + body;
       container.querySelector('#study-back').addEventListener('click', () => ctx.navigate('decks'));
+      container.querySelector('#study-reverse').addEventListener('click', toggleReverseMode);
       container.querySelector('#study-undo').addEventListener('click', performUndo);
       container.querySelector('#done-decks-btn')?.addEventListener('click', () => ctx.navigate('decks'));
       container.querySelector('#done-cards-btn')?.addEventListener('click', () => ctx.navigate('cards', { deckId }));
@@ -338,10 +351,14 @@ export async function renderStudyView(container, ctx, deckId) {
     }
 
     const stageIdx = clampStage(activeCard.stage ?? 0, settings.intervals);
-    const pillText =
+    const basePill =
       activeCard.status === 'new' || activeCard.dueAt == null
         ? 'New'
         : `${isEarly ? 'Early · ' : ''}Stage ${stageIdx + 1}/${settings.intervals.length} · ${formatDuration(settings.intervals[stageIdx])}`;
+    const pillText = isReversed ? `⇄ · ${basePill}` : basePill;
+
+    const questionText = isReversed ? activeCard.back : activeCard.front;
+    const answerText = isReversed ? activeCard.front : activeCard.back;
 
     const previews = getButtonPreviews(activeCard, settings.intervals);
 
@@ -367,10 +384,10 @@ export async function renderStudyView(container, ctx, deckId) {
       <div class="flashcard-stage">
         <div class="flashcard ${!revealed ? 'tappable' : ''}" id="flashcard-surface">
           <div class="flashcard-pill">${esc(pillText)}</div>
-          <div class="flashcard-front">${esc(activeCard.front)}</div>
+          ${renderCardSideHtml(questionText, true)}
           ${
             revealed
-              ? `<div class="flashcard-divider"></div>${renderCardBackHtml(activeCard.back)}`
+              ? `<div class="flashcard-divider"></div>${renderCardSideHtml(answerText, false)}`
               : `<div class="flashcard-hint">Tap card to reveal answer</div>`
           }
         </div>
@@ -379,6 +396,7 @@ export async function renderStudyView(container, ctx, deckId) {
     `;
 
     container.querySelector('#study-back').addEventListener('click', () => ctx.navigate('decks'));
+    container.querySelector('#study-reverse').addEventListener('click', toggleReverseMode);
     container.querySelector('#study-undo').addEventListener('click', performUndo);
     container.querySelector('#study-edit')?.addEventListener('click', () => openEditCurrentModal(activeCard));
 

@@ -106,6 +106,9 @@ export function validateBackup(data) {
       ) {
         errors.push(`decks[${i}].dailyNewLimit must be null or a non-negative number.`);
       }
+      if (d.reverseMode !== undefined && typeof d.reverseMode !== 'boolean') {
+        errors.push(`decks[${i}].reverseMode must be a boolean.`);
+      }
     }
   }
 

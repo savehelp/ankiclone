@@ -387,3 +387,33 @@ export function mapDaysToStage(ankiIvl, intervals = DEFAULT_INTERVALS_MS) {
   }
   return bestIdx;
 }
+
+/**
+ * Return local midnight epoch ms for the calendar day containing `now`.
+ */
+export function getStartOfLocalDayMs(now = Date.now()) {
+  const d = new Date(now);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+/**
+ * Count reviews completed on the same local calendar day as `now`.
+ * DST-safe via getLocalDateKey.
+ */
+export function summarizeTodayReviews(reviews, now = Date.now()) {
+  const todayKey = getLocalDateKey(now);
+  let total = 0;
+  const byDeck = new Map();
+  if (!Array.isArray(reviews)) return { total, byDeck };
+
+  for (let i = 0; i < reviews.length; i++) {
+    const r = reviews[i];
+    if (!r || typeof r.reviewedAt !== 'number' || !Number.isFinite(r.reviewedAt)) continue;
+    if (getLocalDateKey(r.reviewedAt) !== todayKey) continue;
+    total++;
+    if (r.deckId) {
+      byDeck.set(r.deckId, (byDeck.get(r.deckId) ?? 0) + 1);
+    }
+  }
+  return { total, byDeck };
+}

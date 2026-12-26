@@ -1,4 +1,5 @@
 import { SCHEMA_VERSION, defaultSettings } from './backup.js';
+import { getStartOfLocalDayMs, summarizeTodayReviews } from './scheduler.js';
 
 const DB_NAME = 'ankiclone_db';
 const DB_VERSION = 1;
@@ -125,13 +126,14 @@ export async function getDeck(deckId) {
   return deck || null;
 }
 
-export async function createDeck({ name, description = '', dailyNewLimit = null }) {
+export async function createDeck({ name, description = '', dailyNewLimit = null, reverseMode = false }) {
   const now = Date.now();
   const deck = {
     id: generateId('deck'),
     name: String(name).trim(),
     description: String(description ?? '').trim(),
     dailyNewLimit: dailyNewLimit === null || dailyNewLimit === '' ? null : Math.max(0, Math.trunc(Number(dailyNewLimit))),
+    reverseMode: Boolean(reverseMode),
     newIntroducedDate: null,
     newIntroducedCount: 0,
     createdAt: now,
@@ -406,4 +408,15 @@ export async function getDatabaseCounts() {
   ]);
   await txDone(tx);
   return { deckCount, cardCount, reviewCount };
+}
+
+export async function getTodayReviewStats(now = Date.now()) {
+  const db = await openDB();
+  const startMs = getStartOfLocalDayMs(now);
+  const tx = db.transaction('reviews', 'readonly');
+  const rows = await reqToPromise(
+    tx.objectStore('reviews').index('by_reviewedAt').getAll(IDBKeyRange.lowerBound(startMs))
+  );
+  await txDone(tx);
+  return summarizeTodayReviews(rows, now);
 }

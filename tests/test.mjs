@@ -18,6 +18,8 @@ import {
   selectNextCard,
   getDeckStats,
   mapDaysToStage,
+  getStartOfLocalDayMs,
+  summarizeTodayReviews,
 } from '../js/scheduler.js';
 
 import {
@@ -623,4 +625,36 @@ test('isNewerBuildAvailable compares real commit hashes and ignores local/empty 
   assert.equal(isNewerBuildAvailable('', 'def5678'), false);
   assert.equal(isNewerBuildAvailable(null, 'def5678'), false);
   assert.equal(isNewerBuildAvailable('abc1234', undefined), false);
+});
+
+// ─── 9. Reviewed Today Counter & Reverse Mode Validation ─────────────────────
+
+test('summarizeTodayReviews counts only today reviews across decks', () => {
+  const now = new Date(2026, 11, 25, 18, 0, 0).getTime();
+  const startToday = getStartOfLocalDayMs(now);
+  const yesterday = startToday - 1000;
+
+  const reviews = [
+    { id: 'r1', deckId: 'd1', reviewedAt: yesterday },
+    { id: 'r2', deckId: 'd1', reviewedAt: startToday + 60_000 },
+    { id: 'r3', deckId: 'd1', reviewedAt: now },
+    { id: 'r4', deckId: 'd2', reviewedAt: now - 30_000 },
+  ];
+
+  const stats = summarizeTodayReviews(reviews, now);
+  assert.equal(stats.total, 3);
+  assert.equal(stats.byDeck.get('d1'), 2);
+  assert.equal(stats.byDeck.get('d2'), 1);
+});
+
+test('validateBackup validates optional reverseMode boolean on decks', () => {
+  const base = buildBackupPayload({
+    settings: { intervals: [...DEFAULT_INTERVALS_MS], dailyNewLimit: 20, theme: 'system' },
+    decks: [{ id: 'd1', name: 'Spanish', reverseMode: true }],
+    cards: [],
+    reviews: [],
+  });
+  assert.equal(validateBackup(base).ok, true);
+  assert.equal(validateBackup({ ...base, decks: [{ id: 'd1', name: 'Spanish', reverseMode: false }] }).ok, true);
+  assert.equal(validateBackup({ ...base, decks: [{ id: 'd1', name: 'Spanish', reverseMode: 'yes' }] }).ok, false);
 });

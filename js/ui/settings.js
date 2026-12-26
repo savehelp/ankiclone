@@ -60,7 +60,7 @@ export async function renderSettingsView(container, ctx) {
         </div>
         <div class="grid-2">
           <div class="field">
-            <label for="setting-new-limit">Global Daily New Card Limit</label>
+            <label for="setting-new-limit">New Cards per Batch (Global)</label>
             <input id="setting-new-limit" class="input" type="number" min="0" step="1" value="${esc(settings.dailyNewLimit)}">
           </div>
           <div class="field">

@@ -67,8 +67,8 @@ export async function renderDecksView(container, ctx) {
         const readyCount = stats.due + stats.newAvailable;
         const limitText =
           deck.dailyNewLimit !== null && deck.dailyNewLimit !== undefined
-            ? `New limit: ${deck.dailyNewLimit}/day`
-            : `New limit: ${settings.dailyNewLimit}/day (global)`;
+            ? `New batch: ${deck.dailyNewLimit}`
+            : `New batch: ${settings.dailyNewLimit} (global)`;
 
         let nextDueBadge = '';
         if (stats.due === 0 && stats.newAvailable === 0 && stats.nextDueAt !== null) {
@@ -88,7 +88,7 @@ export async function renderDecksView(container, ctx) {
             </div>
             <div class="deck-stats">
               <span class="badge ${stats.due > 0 ? 'badge-due' : ''}">${stats.due} due</span>
-              <span class="badge ${stats.newAvailable > 0 ? 'badge-new' : ''}">${stats.newAvailable} new today${stats.newTotal > stats.newAvailable ? ` (${stats.newTotal} total)` : ''}</span>
+              <span class="badge ${stats.newAvailable > 0 ? 'badge-new' : ''}">${stats.newAvailable} new${stats.newTotal > stats.newAvailable ? ` (${stats.newTotal} total)` : ''}</span>
               ${deckToday > 0 ? `<span class="badge badge-ok">${deckToday.toLocaleString()} today</span>` : ''}
               ${deck.reverseMode ? `<span class="badge">⇄ Reversed</span>` : ''}
               ${stats.due === 0 && stats.newAvailable === 0 && stats.total > 0 ? `<span class="badge badge-ok">Caught up</span>` : ''}
@@ -195,7 +195,7 @@ function openDeckModal(existingDeck, settings, onSaved) {
           <input id="deck-desc-input" class="input" type="text" placeholder="Optional note" value="${esc(existingDeck?.description ?? '')}">
         </div>
         <div class="field">
-          <label for="deck-limit-input">Daily New Card Limit (leave blank for global: ${settings.dailyNewLimit})</label>
+          <label for="deck-limit-input">New Cards per Batch (leave blank for global: ${settings.dailyNewLimit})</label>
           <input id="deck-limit-input" class="input" type="number" min="0" step="1" placeholder="Global default (${settings.dailyNewLimit})" value="${existingDeck?.dailyNewLimit ?? ''}">
         </div>
         <label class="checkbox-row">

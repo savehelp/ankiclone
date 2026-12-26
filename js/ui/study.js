@@ -299,17 +299,19 @@ export async function renderStudyView(container, ctx, deckId) {
           ? `<div class="muted small">Next card due in</div><div class="countdown" id="due-countdown">${esc(formatCountdown(q.nextDueAt - now))}</div>`
           : '';
         const newLimitReached = q.totalNew > 0 && q.newRemainingToday === 0;
+        const batchStep = q.dailyLimit > 0 ? q.dailyLimit : 5;
+        const addCount = Math.min(batchStep, q.totalNew);
 
         body = `
           <div class="study-done">
-            <h2>${newLimitReached ? 'Daily new limit reached' : 'All caught up!'}</h2>
+            <h2>${newLimitReached ? 'Batch complete' : 'All caught up!'}</h2>
             <p class="muted">
               ${sessionCount > 0 ? `You completed ${sessionCount} review${sessionCount === 1 ? '' : 's'} this session. ` : ''}
               ${newLimitReached ? `${q.totalNew.toLocaleString()} new card${q.totalNew === 1 ? '' : 's'} still waiting.` : 'No cards are currently due.'}
             </p>
             ${countdownHtml}
             <div class="btn-row" style="justify-content:center; margin-top:16px;">
-              ${newLimitReached ? `<button type="button" class="btn btn-primary" id="study-more-new">Study +10 New Cards</button>` : ''}
+              ${newLimitReached ? `<button type="button" class="btn btn-primary" id="study-more-new">Study +${addCount} New Card${addCount === 1 ? '' : 's'}</button>` : ''}
               ${hasNextDue ? `<button type="button" class="btn ${newLimitReached ? '' : 'btn-primary'}" id="study-early-btn">Study Next Card Early</button>` : ''}
               <button type="button" class="btn" id="done-decks-btn">Back to Decks</button>
             </div>
@@ -324,7 +326,8 @@ export async function renderStudyView(container, ctx, deckId) {
       container.querySelector('#done-decks-btn')?.addEventListener('click', () => ctx.navigate('decks'));
       container.querySelector('#done-cards-btn')?.addEventListener('click', () => ctx.navigate('cards', { deckId }));
       container.querySelector('#study-more-new')?.addEventListener('click', () => {
-        extraNewAllowed += 10;
+        const batchStep = q.dailyLimit > 0 ? q.dailyLimit : 5;
+        extraNewAllowed += batchStep;
         draw();
       });
       container.querySelector('#study-early-btn')?.addEventListener('click', () => {
@@ -363,8 +366,7 @@ export async function renderStudyView(container, ctx, deckId) {
     const previews = getButtonPreviews(activeCard, settings.intervals);
 
     const footerHtml = !revealed
-      ? `<button type="button" class="btn btn-primary btn-lg" id="show-answer-btn">Show Answer</button>
-         <div class="keyboard-hint">Space or Enter to reveal</div>`
+      ? ''
       : `<div class="rating-grid">
           ${previews
             .map(
@@ -382,7 +384,7 @@ export async function renderStudyView(container, ctx, deckId) {
     container.innerHTML = `
       ${topbar}
       <div class="flashcard-stage">
-        <div class="flashcard" id="flashcard-surface">
+        <div class="flashcard ${!revealed ? 'tappable' : ''}" id="flashcard-surface">
           <div class="flashcard-pill">${esc(pillText)}</div>
           ${renderCardSideHtml(questionText, true)}
           ${
@@ -401,11 +403,12 @@ export async function renderStudyView(container, ctx, deckId) {
     container.querySelector('#study-edit')?.addEventListener('click', () => openEditCurrentModal(activeCard));
 
     if (!revealed) {
-      const reveal = () => {
+      container.querySelector('#flashcard-surface').addEventListener('click', () => {
+        const sel = window.getSelection();
+        if (sel && sel.toString().length > 0) return;
         revealed = true;
         draw();
-      };
-      container.querySelector('#show-answer-btn').addEventListener('click', reveal);
+      });
     } else {
       container.querySelectorAll('.rate-btn').forEach((btn) => {
         btn.addEventListener('click', () => {

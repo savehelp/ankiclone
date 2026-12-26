@@ -23,7 +23,7 @@ import { esc, confirmDialog, showToast, formatRelativeDate, formatExactTimestamp
 export async function renderSettingsView(container, ctx) {
   let settings = await getSettings();
   let counts = await getDatabaseCounts();
-  let draftIntervals = [...settings.intervals];
+  let draftLabels = settings.intervals.map(formatDuration);
 
   function draw() {
     const lastBackupText = settings.lastBackupAt
@@ -33,37 +33,6 @@ export async function renderSettingsView(container, ctx) {
     container.innerHTML = `
       <div class="section-heading">
         <h1>Settings</h1>
-      </div>
-
-      <div class="panel">
-        <div class="panel-header">
-          <h2 class="panel-title">Full Backup &amp; Restore</h2>
-          <span class="badge">JSON v1</span>
-        </div>
-        <div class="stats-grid">
-          <div class="stat-box">
-            <div class="stat-val">${counts.deckCount.toLocaleString()}</div>
-            <div class="stat-lbl">Decks</div>
-          </div>
-          <div class="stat-box">
-            <div class="stat-val">${counts.cardCount.toLocaleString()}</div>
-            <div class="stat-lbl">Cards</div>
-          </div>
-          <div class="stat-box">
-            <div class="stat-val">${counts.reviewCount.toLocaleString()}</div>
-            <div class="stat-lbl">Reviews</div>
-          </div>
-        </div>
-        <p class="small muted" style="margin-top:0;">
-          Last backup: <strong>${esc(lastBackupText)}</strong><br>
-          Browser storage is not guaranteed permanent on iOS. Save full JSON backups to iCloud Drive or your computer regularly.
-        </p>
-        <input id="restore-file-input" type="file" accept=".json,application/json" class="file-input-hidden">
-        <div class="btn-row">
-          <button type="button" class="btn btn-primary" id="export-backup-btn">Export Full Backup (.json)</button>
-          <button type="button" class="btn" id="restore-backup-btn">Restore From Backup…</button>
-        </div>
-        <div id="restore-status" style="margin-top:10px;"></div>
       </div>
 
       <div class="panel">
@@ -107,6 +76,37 @@ export async function renderSettingsView(container, ctx) {
           </select>
         </div>
         <button type="button" class="btn btn-primary btn-sm" id="save-prefs-btn">Save Preferences</button>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Full Backup &amp; Restore</h2>
+          <span class="badge">JSON v1</span>
+        </div>
+        <div class="stats-grid">
+          <div class="stat-box">
+            <div class="stat-val">${counts.deckCount.toLocaleString()}</div>
+            <div class="stat-lbl">Decks</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-val">${counts.cardCount.toLocaleString()}</div>
+            <div class="stat-lbl">Cards</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-val">${counts.reviewCount.toLocaleString()}</div>
+            <div class="stat-lbl">Reviews</div>
+          </div>
+        </div>
+        <p class="small muted" style="margin-top:0;">
+          Last backup: <strong>${esc(lastBackupText)}</strong><br>
+          Browser storage is not guaranteed permanent on iOS. Save full JSON backups to iCloud Drive or your computer regularly.
+        </p>
+        <input id="restore-file-input" type="file" class="file-input-hidden">
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" id="export-backup-btn">Export Full Backup (.json)</button>
+          <button type="button" class="btn" id="restore-backup-btn">Restore From Backup…</button>
+        </div>
+        <div id="restore-status" style="margin-top:10px;"></div>
       </div>
     `;
 
@@ -186,7 +186,7 @@ export async function renderSettingsView(container, ctx) {
         await replaceAllData(parsed);
         settings = await getSettings();
         counts = await getDatabaseCounts();
-        draftIntervals = [...settings.intervals];
+        draftLabels = settings.intervals.map(formatDuration);
         ctx.applyTheme(settings.theme);
         showToast('Backup restored successfully!', 'success');
         draw();
@@ -198,13 +198,14 @@ export async function renderSettingsView(container, ctx) {
     // Ladder controls
     container.querySelector('#add-step-btn').addEventListener('click', () => {
       syncDraftFromInputs();
-      const last = draftIntervals[draftIntervals.length - 1] ?? 60000;
-      draftIntervals.push(last * 2);
+      const lastLabel = draftLabels[draftLabels.length - 1];
+      const lastMs = parseDuration(lastLabel) ?? settings.intervals[settings.intervals.length - 1] ?? 60000;
+      draftLabels.push(formatDuration(lastMs * 2));
       drawLadderRows();
     });
 
     container.querySelector('#reset-ladder-btn').addEventListener('click', () => {
-      draftIntervals = [...DEFAULT_INTERVALS_MS];
+      draftLabels = DEFAULT_INTERVALS_MS.map(formatDuration);
       container.querySelector('#ladder-error').textContent = '';
       drawLadderRows();
     });
@@ -247,7 +248,7 @@ export async function renderSettingsView(container, ctx) {
 
       settings = { ...settings, intervals: check.intervals };
       await saveSettings(settings);
-      draftIntervals = [...settings.intervals];
+      draftLabels = settings.intervals.map(formatDuration);
       drawLadderRows();
       showToast('Interval ladder saved.', 'success');
     });
@@ -266,18 +267,18 @@ export async function renderSettingsView(container, ctx) {
 
   function syncDraftFromInputs() {
     const inputs = [...container.querySelectorAll('.ladder-step-input')];
-    draftIntervals = inputs.map((inp, idx) => parseDuration(inp.value) ?? draftIntervals[idx] ?? 60000);
+    draftLabels = inputs.map((inp) => inp.value);
   }
 
   function drawLadderRows() {
     const listEl = container.querySelector('#ladder-list');
-    listEl.innerHTML = draftIntervals
+    listEl.innerHTML = draftLabels
       .map(
-        (ms, idx) => `
+        (label, idx) => `
         <div class="ladder-row">
           <span class="ladder-index">Stage ${idx + 1}</span>
-          <input type="text" class="input ladder-step-input" value="${esc(formatDuration(ms))}" aria-label="Stage ${idx + 1} interval">
-          <button type="button" class="btn btn-sm btn-ghost" data-remove="${idx}" ${draftIntervals.length <= 1 ? 'disabled' : ''} title="Remove stage">✕</button>
+          <input type="text" class="input ladder-step-input" value="${esc(label)}" aria-label="Stage ${idx + 1} interval">
+          <button type="button" class="btn btn-sm btn-ghost" data-remove="${idx}" ${draftLabels.length <= 1 ? 'disabled' : ''} title="Remove stage">✕</button>
         </div>
       `
       )
@@ -287,8 +288,8 @@ export async function renderSettingsView(container, ctx) {
       btn.addEventListener('click', () => {
         syncDraftFromInputs();
         const idx = Number(btn.dataset.remove);
-        if (draftIntervals.length > 1) {
-          draftIntervals.splice(idx, 1);
+        if (draftLabels.length > 1) {
+          draftLabels.splice(idx, 1);
           drawLadderRows();
         }
       });

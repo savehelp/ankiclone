@@ -34,7 +34,7 @@ export async function renderImportView(container, ctx) {
       </div>
 
       <div class="field">
-        <input id="import-file" type="file" accept=".csv,.tsv,.txt,.json,text/csv,text/tab-separated-values,text/plain,application/json" class="file-input-hidden">
+        <input id="import-file" type="file" class="file-input-hidden">
         <div class="btn-row">
           <button type="button" class="btn" id="pick-import-file">Choose File…</button>
           <span class="small muted" id="import-filename">No file selected</span>
@@ -82,6 +82,20 @@ export async function renderImportView(container, ctx) {
   fileInput.addEventListener('change', async () => {
     const file = fileInput.files?.[0];
     if (!file) return;
+    if (file.name.toLowerCase().endsWith('.apkg')) {
+      fileInput.value = '';
+      loadedFilename = file.name;
+      filenameSpan.textContent = file.name;
+      previewPanel.classList.remove('hidden');
+      previewPanel.innerHTML = `
+        <div class="banner banner-info" style="margin:0;">
+          <span><strong>.apkg</strong> packages are handled by the standalone converter (which runs locally in your browser and can import directly into this app).</span>
+          <a href="./converter.html" class="btn btn-primary btn-sm">Open .apkg Converter</a>
+        </div>
+      `;
+      parsed = null;
+      return;
+    }
     try {
       loadedFilename = file.name;
       rawText = await file.text();

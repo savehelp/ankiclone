@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ankiclone-v1';
+const CACHE_NAME = 'ankiclone-v2';
 
 // Core PWA assets only (all relative paths for GitHub Pages subpath hosting).
 // converter.html and CDN scripts are intentionally excluded so core offline install stays minimal.

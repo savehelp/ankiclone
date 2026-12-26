@@ -1,6 +1,7 @@
 import { DEFAULT_INTERVALS_MS, mapDaysToStage, parseDuration, formatDuration, validateIntervals } from './scheduler.js';
 import { buildBackupPayload, serializeTsv, deliverFile } from './backup.js';
 import { cleanAnkiHtml } from './importer.js';
+import { openDB, getSettings, createDeck, bulkPutCards, generateId } from './db.js';
 import { esc, showToast, sanitizeFilename } from './ui/helpers.js';
 
 const CDN = {
@@ -220,7 +221,7 @@ function buildConvertedDeck({ notes, frontIdx, backIdx, cleanHtml, mapIntervals,
     }
 
     cards.push({
-      id: `card_anki_${n.id}`,
+      id: generateId('card'),
       deckId,
       front,
       back,
@@ -252,31 +253,55 @@ function initUI() {
 
   document.getElementById('pick-apkg-btn').addEventListener('click', () => fileInput.click());
 
+  let userIntervals = [...DEFAULT_INTERVALS_MS];
+  getSettings()
+    .then((s) => {
+      if (Array.isArray(s?.intervals) && s.intervals.length > 0) {
+        userIntervals = [...s.intervals];
+      }
+    })
+    .catch(() => {});
+
   fileInput.addEventListener('change', async () => {
     const file = fileInput.files?.[0];
+    fileInput.value = '';
     if (!file) return;
     filenameEl.textContent = file.name;
     optionsPanel.classList.add('hidden');
     previewPanel.classList.add('hidden');
 
     try {
-      const { fflate, fzstd, SQL } = await ensureLibraries(setStatus);
       setStatus('Reading archive…');
       const buf = new Uint8Array(await file.arrayBuffer());
-      const entries = fflate.unzipSync(buf);
+      if (buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
+        throw new Error('This file does not appear to be a valid .apkg (ZIP) archive. Make sure it finished downloading.');
+      }
+
+      const { fflate, fzstd, SQL } = await ensureLibraries(setStatus);
+      setStatus('Extracting collection database (skipping media)…');
+      const entries = fflate.unzipSync(buf, {
+        filter: (f) => /(?:^|\/)collection\.anki2(?:1b?)?$/i.test(f.name),
+      });
+
+      const entryNames = Object.keys(entries);
+      const findEntry = (re) => entryNames.find((n) => re.test(n)) || null;
 
       let dbBytes = null;
       let dbEntryName = null;
-      if (entries['collection.anki21b']) {
-        setStatus('Decompressing collection.anki21b (Zstd)…');
-        dbBytes = fzstd.decompress(entries['collection.anki21b']);
-        dbEntryName = 'collection.anki21b';
-      } else if (entries['collection.anki21']) {
-        dbBytes = entries['collection.anki21'];
-        dbEntryName = 'collection.anki21';
-      } else if (entries['collection.anki2']) {
-        dbBytes = entries['collection.anki2'];
-        dbEntryName = 'collection.anki2';
+      const bName = findEntry(/(?:^|\/)collection\.anki21b$/i);
+      const n21Name = findEntry(/(?:^|\/)collection\.anki21$/i);
+      const n2Name = findEntry(/(?:^|\/)collection\.anki2$/i);
+
+      if (bName) {
+        setStatus(`Decompressing ${bName} (Zstd)…`);
+        dbBytes = fzstd.decompress(entries[bName]);
+        dbEntryName = bName;
+      } else if (n21Name) {
+        dbBytes = entries[n21Name];
+        dbEntryName = n21Name;
+      } else if (n2Name) {
+        dbBytes = entries[n2Name];
+        dbEntryName = n2Name;
       } else {
         throw new Error('No Anki collection database found inside .apkg (expected collection.anki21b, .anki21, or .anki2).');
       }
@@ -341,12 +366,14 @@ function initUI() {
       </label>
       <div class="field" id="conv-ladder-wrap">
         <label for="conv-ladder-str">Target interval ladder (comma-separated, used if mapping intervals)</label>
-        <input id="conv-ladder-str" class="input" type="text" value="${DEFAULT_INTERVALS_MS.map(formatDuration).join(', ')}">
+        <input id="conv-ladder-str" class="input" type="text" value="${userIntervals.map(formatDuration).join(', ')}">
       </div>
       <div class="btn-row" style="margin-top:12px;">
-        <button type="button" class="btn btn-primary" id="download-json-btn">Download AnkiClone JSON</button>
+        <button type="button" class="btn btn-primary" id="direct-import-btn">Import Directly Into App</button>
+        <button type="button" class="btn" id="download-json-btn">Download AnkiClone JSON</button>
         <button type="button" class="btn" id="download-tsv-btn">Download UTF-8 TSV</button>
       </div>
+      <div id="direct-import-status" style="margin-top:10px;"></div>
     `;
 
     const frontSel = optionsPanel.querySelector('#conv-front');
@@ -410,6 +437,39 @@ function initUI() {
     optionsPanel.querySelectorAll('select, input[type="checkbox"]').forEach((el) =>
       el.addEventListener('change', updatePreview)
     );
+
+    optionsPanel.querySelector('#direct-import-btn').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const statusBox = optionsPanel.querySelector('#direct-import-status');
+      btn.disabled = true;
+      btn.textContent = 'Importing…';
+      statusBox.innerHTML = '';
+      try {
+        const p = getParams();
+        const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
+        if (cards.length === 0) throw new Error('No non-empty cards to import.');
+        await openDB();
+        const createdDeck = await createDeck({
+          name: p.deckName,
+          description: 'Imported from Anki .apkg',
+        });
+        const readyCards = cards.map((c) => ({ ...c, deckId: createdDeck.id }));
+        await bulkPutCards(readyCards);
+        showToast(`Imported ${readyCards.length.toLocaleString()} cards into "${createdDeck.name}".`, 'success', 3500);
+        statusBox.innerHTML = `
+          <div class="banner banner-success" style="margin:0;">
+            <span>Imported <strong>${readyCards.length.toLocaleString()}</strong> cards into <strong>${esc(createdDeck.name)}</strong>!</span>
+            <a href="./index.html" class="btn btn-primary btn-sm">Open App</a>
+          </div>
+        `;
+      } catch (err) {
+        statusBox.innerHTML = `<div class="banner banner-danger" style="margin:0;">Import failed: ${esc(err.message)}</div>`;
+        showToast(`Import failed: ${err.message}`, 'error', 4000);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Import Directly Into App';
+      }
+    });
 
     optionsPanel.querySelector('#download-json-btn').addEventListener('click', async () => {
       const p = getParams();

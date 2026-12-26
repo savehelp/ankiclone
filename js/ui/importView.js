@@ -114,7 +114,7 @@ export async function renderImportView(container, ctx) {
   container.querySelector('#parse-import-btn').addEventListener('click', () => {
     if (pasteArea.value.trim()) {
       rawText = pasteArea.value;
-      if (!loadedFilename || !fileInput.files?.length) loadedFilename = 'pasted.txt';
+      if (!loadedFilename) loadedFilename = 'pasted.txt';
     }
     runPreview();
   });

@@ -29,6 +29,7 @@ export async function renderSettingsView(container, ctx) {
   let draftLabels = settings.intervals.map(formatDuration);
 
   function draw() {
+    if (ctx.isStale?.()) return;
     const lastBackupText = settings.lastBackupAt
       ? `${formatRelativeDate(settings.lastBackupAt)} (${formatExactTimestamp(settings.lastBackupAt)})`
       : 'Never';
@@ -130,6 +131,7 @@ export async function renderSettingsView(container, ctx) {
           'application/json'
         );
         if (!result.cancelled) {
+          syncDraftFromInputs();
           await saveSettings(data.settings);
           settings = data.settings;
           showToast('Full backup saved.', 'success');

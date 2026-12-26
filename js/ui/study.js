@@ -279,6 +279,13 @@ export function createStudySession({
       const updated = await persistUpdateCard(cardId, { front, back });
       const idx = cards.findIndex((c) => c.id === cardId);
       if (idx !== -1) cards[idx] = updated;
+      if (lastAction && lastAction.newCardId === cardId) {
+        lastAction.previousCard = {
+          ...lastAction.previousCard,
+          front: updated.front,
+          back: updated.back,
+        };
+      }
       return updated;
     } finally {
       isSubmitting = false;
@@ -403,6 +410,7 @@ export async function renderStudyView(container, ctx, deckId) {
   }
 
   function openEditCurrentModal(card) {
+    session.pauseTimer();
     openModal({
       title: 'Edit Card',
       bodyHtml: `
@@ -427,6 +435,9 @@ export async function renderStudyView(container, ctx, deckId) {
           </div>
         </form>
       `,
+      onClose() {
+        if (!destroyed) session.resumeTimer();
+      },
       onMount(box, close) {
         box.querySelector('[data-cancel]').addEventListener('click', close);
         box.querySelector('#sc-delete').addEventListener('click', async () => {

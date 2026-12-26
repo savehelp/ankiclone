@@ -44,7 +44,12 @@ async function navigate(view, params = {}) {
 
   try {
     if (view === 'decks') {
-      await renderDecksView(mainEl, ctx);
+      const cleanup = await renderDecksView(mainEl, ctx);
+      if (myToken !== navToken) {
+        if (typeof cleanup === 'function') cleanup();
+        return;
+      }
+      cleanupCurrentView = cleanup;
     } else if (view === 'study') {
       const cleanup = await renderStudyView(mainEl, ctx, params.deckId);
       if (myToken !== navToken) {
@@ -59,7 +64,12 @@ async function navigate(view, params = {}) {
     } else if (view === 'settings') {
       await renderSettingsView(mainEl, ctx);
     } else {
-      await renderDecksView(mainEl, ctx);
+      const cleanup = await renderDecksView(mainEl, ctx);
+      if (myToken !== navToken) {
+        if (typeof cleanup === 'function') cleanup();
+        return;
+      }
+      cleanupCurrentView = cleanup;
     }
   } catch (err) {
     if (myToken !== navToken) return;

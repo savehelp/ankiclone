@@ -1135,3 +1135,29 @@ test('convertApkgBuffer maps negative Anki learning intervals and creates unique
   assert.equal(r1.cards[0].stage, 1); // 10m
   assert.notEqual(r1.cards[0].id, r2.cards[0].id);
 });
+
+test('editing a just-rated card preserves the edited text across undo', async () => {
+  const t0 = 1_766_700_000_000;
+  const fx = makeStudyFixture(t0);
+  const cards = [
+    { id: 'A', deckId: 'd1', front: 'gato', back: 'cat', status: 'learning', stage: 1, dueAt: t0 - 1_000, reps: 2, createdAt: 1 },
+  ];
+  const session = fx.makeSession(cards);
+
+  assert.equal(session.getState().activeCard.id, 'A');
+  assert.equal(session.reveal(), true);
+  await session.rate(1);
+
+  // Edit the card right after rating it (e.g. via Study Next Card Early)
+  assert.equal(session.studyEarly(), true);
+  await session.editCard('A', { front: 'el gato', back: 'the cat' });
+
+  // Undo should restore prior scheduling state WITHOUT wiping the typo fix
+  const restored = await session.undo();
+  assert.equal(restored.stage, 1);
+  assert.equal(restored.reps, 2);
+  assert.equal(restored.front, 'el gato');
+  assert.equal(restored.back, 'the cat');
+  assert.equal(session.getState().activeCard.front, 'el gato');
+  assert.equal(session.getState().activeCard.back, 'the cat');
+});

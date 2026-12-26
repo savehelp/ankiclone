@@ -410,6 +410,14 @@ export async function getDatabaseCounts() {
   return { deckCount, cardCount, reviewCount };
 }
 
+export async function listAllReviews() {
+  const db = await openDB();
+  const tx = db.transaction('reviews', 'readonly');
+  const reviews = await reqToPromise(tx.objectStore('reviews').getAll());
+  await txDone(tx);
+  return reviews;
+}
+
 export async function getTodayReviewStats(now = Date.now()) {
   const db = await openDB();
   const startMs = getStartOfLocalDayMs(now);

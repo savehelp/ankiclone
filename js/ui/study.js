@@ -17,6 +17,7 @@ import {
   formatDuration,
   formatCountdown,
   clampStage,
+  MAX_REVIEW_DURATION_MS,
 } from '../scheduler.js';
 import { esc, openModal, confirmDialog, showToast, formatExactTimestamp } from './helpers.js';
 
@@ -69,6 +70,7 @@ export function createStudySession({
   let cards = initialCards;
   let activeCardId = null;
   let activeCardIsEarly = false;
+  let cardShownAt = null;
   let revealed = false;
   let isSubmitting = false;
   let extraNewAllowed = 0;
@@ -83,6 +85,7 @@ export function createStudySession({
   function clearActiveCard() {
     activeCardId = null;
     activeCardIsEarly = false;
+    cardShownAt = null;
     revealed = false;
   }
 
@@ -110,6 +113,7 @@ export function createStudySession({
     if (activeCardId === null && q.card) {
       activeCardId = q.card.id;
       activeCardIsEarly = false;
+      cardShownAt = now;
       revealed = false;
       activeCard = q.card;
     }
@@ -149,6 +153,9 @@ export function createStudySession({
     };
 
     const { updatedCard, reviewRecord } = computeReview(activeCard, delta, settings.intervals, now);
+    if (cardShownAt !== null) {
+      reviewRecord.durationMs = Math.max(500, Math.min(now - cardShownAt, MAX_REVIEW_DURATION_MS));
+    }
 
     let deckNewUpdate = null;
     if (prevCard.status === 'new' || prevCard.dueAt == null) {
@@ -202,6 +209,7 @@ export function createStudySession({
       if (sessionCount > 0) sessionCount--;
       activeCardId = action.previousCard.id;
       activeCardIsEarly = Boolean(action.previousWasEarly);
+      cardShownAt = nowFn();
       revealed = false;
       return action.previousCard;
     } finally {
@@ -211,16 +219,19 @@ export function createStudySession({
 
   function studyEarly() {
     if (isSubmitting || getActiveCard()) return false;
-    const q = getQueue(nowFn());
+    const now = nowFn();
+    const q = getQueue(now);
     if (q.card) {
       activeCardId = q.card.id;
       activeCardIsEarly = false;
+      cardShownAt = now;
       revealed = false;
       return true;
     }
     if (q.nextUpcomingCard) {
       activeCardId = q.nextUpcomingCard.id;
       activeCardIsEarly = true;
+      cardShownAt = now;
       revealed = false;
       return true;
     }
@@ -271,6 +282,7 @@ export function createStudySession({
       const next = !deck.reverseMode;
       const updatedDeck = await persistUpdateDeck(deck.id, { reverseMode: next });
       deck = updatedDeck || { ...deck, reverseMode: next };
+      if (activeCardId !== null) cardShownAt = nowFn();
       revealed = false;
       return Boolean(deck.reverseMode);
     } finally {

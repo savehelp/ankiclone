@@ -417,3 +417,93 @@ export function summarizeTodayReviews(reviews, now = Date.now()) {
   }
   return { total, byDeck };
 }
+
+export const MAX_REVIEW_DURATION_MS = 120_000; // 2-minute cap per review so AFK gaps don't skew pace
+export const DEFAULT_PACE_MS_PER_CARD = 8_000;
+
+/**
+ * Estimate total active study time (ms) spent on each deck from its review history.
+ * Uses explicit review.durationMs when present (capped at MAX_REVIEW_DURATION_MS),
+ * and falls back to inter-review gaps (<= MAX_REVIEW_DURATION_MS) for legacy reviews.
+ */
+export function estimateDeckTimeSpentByDeck(reviews) {
+  const byDeck = new Map();
+  if (!Array.isArray(reviews) || reviews.length === 0) return byDeck;
+
+  const grouped = new Map();
+  for (let i = 0; i < reviews.length; i++) {
+    const r = reviews[i];
+    if (!r || !r.deckId) continue;
+    if (!grouped.has(r.deckId)) grouped.set(r.deckId, []);
+    grouped.get(r.deckId).push(r);
+  }
+
+  for (const [deckId, list] of grouped) {
+    list.sort((a, b) => (a.reviewedAt ?? 0) - (b.reviewedAt ?? 0));
+    let totalMs = 0;
+    let prevReviewedAt = null;
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
+      if (typeof r.durationMs === 'number' && Number.isFinite(r.durationMs) && r.durationMs > 0) {
+        totalMs += Math.min(r.durationMs, MAX_REVIEW_DURATION_MS);
+      } else if (
+        prevReviewedAt !== null &&
+        typeof r.reviewedAt === 'number' &&
+        Number.isFinite(r.reviewedAt)
+      ) {
+        const gap = r.reviewedAt - prevReviewedAt;
+        if (gap > 0 && gap <= MAX_REVIEW_DURATION_MS) {
+          totalMs += gap;
+        }
+      }
+      if (typeof r.reviewedAt === 'number' && Number.isFinite(r.reviewedAt)) {
+        prevReviewedAt = r.reviewedAt;
+      }
+    }
+    byDeck.set(deckId, totalMs);
+  }
+
+  return byDeck;
+}
+
+/**
+ * Estimate time left (ms) to finish a deck using average pace:
+ * (totalTimeSpent / seenCount) * remainingNew (equivalently pace * totalCards - totalTimeSpent).
+ */
+export function estimateDeckTimeLeftMs({ totalCards, remainingNew, dueCount, totalTimeSpentMs }) {
+  const total = Math.max(0, Number(totalCards) || 0);
+  const remaining = Math.max(0, Number(remainingNew) || 0);
+  const due = Math.max(0, Number(dueCount) || 0);
+  const spent = Math.max(0, Number(totalTimeSpentMs) || 0);
+  const seenCount = Math.max(0, total - remaining);
+
+  if (remaining > 0) {
+    const pace = seenCount > 0 && spent > 0 ? spent / seenCount : DEFAULT_PACE_MS_PER_CARD;
+    return pace * remaining;
+  }
+
+  if (due > 0) {
+    const pace = seenCount > 0 && spent > 0 ? Math.min(spent / seenCount, 30_000) : DEFAULT_PACE_MS_PER_CARD;
+    return pace * due;
+  }
+
+  return 0;
+}
+
+/**
+ * Format estimated time left in hours (or minutes if less than an hour).
+ */
+export function formatTimeLeft(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '0m';
+  if (ms < MS.HOUR) {
+    const mins = Math.max(1, Math.round(ms / MS.MINUTE));
+    if (mins >= 60) return '1h';
+    return `${mins}m`;
+  }
+  const hours = ms / MS.HOUR;
+  if (hours < 10) {
+    const rounded = Math.round(hours * 10) / 10;
+    return Number.isInteger(rounded) ? `${rounded}h` : `${rounded.toFixed(1)}h`;
+  }
+  return `${Math.round(hours)}h`;
+}

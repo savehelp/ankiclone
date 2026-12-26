@@ -20,6 +20,11 @@ import {
   mapDaysToStage,
   getStartOfLocalDayMs,
   summarizeTodayReviews,
+  MAX_REVIEW_DURATION_MS,
+  DEFAULT_PACE_MS_PER_CARD,
+  estimateDeckTimeSpentByDeck,
+  estimateDeckTimeLeftMs,
+  formatTimeLeft,
 } from '../js/scheduler.js';
 
 import {
@@ -890,4 +895,64 @@ test('undo, study early, edit, reverse mode, and delete handle pinned active car
   state = session.getState();
   assert.equal(state.activeCard.id, 'B');
   assert.equal(state.isEarly, false);
+});
+
+// ─── 11. Deck Pace & Time Left Estimation ────────────────────────────────────
+
+test('estimateDeckTimeSpentByDeck uses clamped durationMs and legacy gaps safely', () => {
+  const reviews = [
+    { deckId: 'd1', reviewedAt: 10_000, durationMs: 6_000 },
+    { deckId: 'd1', reviewedAt: 20_000, durationMs: 999_999 }, // clamped to MAX_REVIEW_DURATION_MS
+    { deckId: 'd2', reviewedAt: 1_000 },
+    { deckId: 'd2', reviewedAt: 11_000 }, // legacy gap = 10s
+    { deckId: 'd2', reviewedAt: 1_000_000 }, // >2m AFK gap ignored
+    { deckId: 'd2', reviewedAt: 1_005_000 }, // legacy gap = 5s
+  ];
+  const map = estimateDeckTimeSpentByDeck(reviews);
+  assert.equal(map.get('d1'), 6_000 + MAX_REVIEW_DURATION_MS);
+  assert.equal(map.get('d2'), 15_000);
+});
+
+test('estimateDeckTimeLeftMs and formatTimeLeft compute accurate estimates', () => {
+  // 10 seen in 100s => 10s/card; 360 remaining => 3600s = 1h
+  const oneHour = estimateDeckTimeLeftMs({
+    totalCards: 370,
+    remainingNew: 360,
+    dueCount: 0,
+    totalTimeSpentMs: 100_000,
+  });
+  assert.equal(oneHour, 3_600_000);
+  assert.equal(formatTimeLeft(oneHour), '1h');
+
+  // Fallback when 0 cards seen
+  assert.equal(
+    estimateDeckTimeLeftMs({ totalCards: 100, remainingNew: 100, dueCount: 0, totalTimeSpentMs: 0 }),
+    100 * DEFAULT_PACE_MS_PER_CARD
+  );
+
+  // 0 when completely finished
+  assert.equal(
+    estimateDeckTimeLeftMs({ totalCards: 50, remainingNew: 0, dueCount: 0, totalTimeSpentMs: 50_000 }),
+    0
+  );
+  assert.equal(formatTimeLeft(0), '0m');
+  assert.equal(formatTimeLeft(45 * 60_000), '45m');
+  assert.equal(formatTimeLeft(59.9 * 60_000), '1h');
+  assert.equal(formatTimeLeft(2.5 * 3_600_000), '2.5h');
+  assert.equal(formatTimeLeft(2 * 3_600_000), '2h');
+  assert.equal(formatTimeLeft(14.7 * 3_600_000), '15h');
+});
+
+test('createStudySession.rate records clamped durationMs on reviewRecord', async () => {
+  const t0 = 1_766_700_000_000;
+  const fx = makeStudyFixture(t0);
+  const cards = [
+    { id: 'A', deckId: 'd1', front: 'alpha', back: '1', status: 'new', stage: 0, dueAt: null, createdAt: 1 },
+  ];
+  const session = fx.makeSession(cards);
+  assert.equal(session.getState().activeCard.id, 'A');
+  fx.setNow(t0 + 12_500);
+  assert.equal(session.reveal(), true);
+  const res = await session.rate(1);
+  assert.equal(res.reviewRecord.durationMs, 12_500);
 });

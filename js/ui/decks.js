@@ -7,20 +7,28 @@ import {
   getSettings,
   exportAllData,
   saveSettings,
-  getTodayReviewStats,
+  listAllReviews,
 } from '../db.js';
-import { getDeckStats, formatCountdown } from '../scheduler.js';
+import {
+  getDeckStats,
+  summarizeTodayReviews,
+  estimateDeckTimeSpentByDeck,
+  estimateDeckTimeLeftMs,
+  formatTimeLeft,
+} from '../scheduler.js';
 import { buildBackupPayload, deliverFile, formatBackupFilename } from '../backup.js';
 import { esc, openModal, confirmDialog, showToast, formatRelativeDate } from './helpers.js';
 
 export async function renderDecksView(container, ctx) {
   const now = Date.now();
-  const [settings, decks, allCards, todayStats] = await Promise.all([
+  const [settings, decks, allCards, allReviews] = await Promise.all([
     getSettings(),
     listDecks(),
     listAllCards(),
-    getTodayReviewStats(now),
+    listAllReviews(),
   ]);
+  const todayStats = summarizeTodayReviews(allReviews, now);
+  const timeSpentByDeck = estimateDeckTimeSpentByDeck(allReviews);
   const cardsByDeck = new Map();
   for (const d of decks) cardsByDeck.set(d.id, []);
   for (const c of allCards) {
@@ -65,36 +73,30 @@ export async function renderDecksView(container, ctx) {
         const deckCards = cardsByDeck.get(deck.id) || [];
         const stats = getDeckStats(deckCards, deck, settings.dailyNewLimit, now);
         const readyCount = stats.due + stats.newAvailable;
-        const limitText =
-          deck.dailyNewLimit !== null && deck.dailyNewLimit !== undefined
-            ? `New batch: ${deck.dailyNewLimit}`
-            : `New batch: ${settings.dailyNewLimit} (global)`;
-
-        let nextDueBadge = '';
-        if (stats.due === 0 && stats.newAvailable === 0 && stats.nextDueAt !== null) {
-          nextDueBadge = `<span class="badge">Next: ${esc(formatCountdown(stats.nextDueAt - now))}</span>`;
-        }
-
-        const deckToday = todayStats.byDeck.get(deck.id) || 0;
+        const reviewedCount = stats.learning;
+        const timeLeftMs = estimateDeckTimeLeftMs({
+          totalCards: stats.total,
+          remainingNew: stats.newTotal,
+          dueCount: stats.due,
+          totalTimeSpentMs: timeSpentByDeck.get(deck.id) || 0,
+        });
+        const timeLeftLabel = formatTimeLeft(timeLeftMs);
 
         return `
           <div class="deck-card" data-deck-id="${esc(deck.id)}">
             <div class="deck-top">
-              <div>
+              <div style="min-width:0; flex:1;">
                 <h2 class="deck-name">${esc(deck.name)}</h2>
                 ${deck.description ? `<p class="deck-desc">${esc(deck.description)}</p>` : ''}
               </div>
-              <span class="badge">${stats.total.toLocaleString()} card${stats.total === 1 ? '' : 's'}</span>
+              <span class="deck-card-count">${deck.reverseMode ? '⇄ · ' : ''}${stats.total.toLocaleString()} card${stats.total === 1 ? '' : 's'}</span>
             </div>
             <div class="deck-stats">
-              <span class="badge ${stats.due > 0 ? 'badge-due' : ''}">${stats.due} due</span>
-              <span class="badge ${stats.newAvailable > 0 ? 'badge-new' : ''}">${stats.newAvailable} new${stats.newTotal > stats.newAvailable ? ` (${stats.newTotal} total)` : ''}</span>
-              ${deckToday > 0 ? `<span class="badge badge-ok">${deckToday.toLocaleString()} today</span>` : ''}
-              ${deck.reverseMode ? `<span class="badge">⇄ Reversed</span>` : ''}
-              ${stats.due === 0 && stats.newAvailable === 0 && stats.total > 0 ? `<span class="badge badge-ok">Caught up</span>` : ''}
-              ${nextDueBadge}
+              <span class="badge ${stats.due > 0 ? 'badge-due' : ''}">${stats.due.toLocaleString()} due</span>
+              <span class="badge ${stats.newTotal > 0 ? 'badge-new' : ''}">${stats.newTotal.toLocaleString()} remaining</span>
+              <span class="badge ${reviewedCount > 0 ? 'badge-ok' : ''}">${reviewedCount.toLocaleString()} reviewed</span>
+              <span class="badge">${esc(timeLeftLabel)} left</span>
             </div>
-            <div class="small muted" style="margin-bottom:10px;">${esc(limitText)}</div>
             <div class="deck-actions">
               <button type="button" class="btn ${readyCount > 0 ? 'btn-primary' : ''} btn-study" data-action="study">Study</button>
               <button type="button" class="btn" data-action="cards">Cards</button>

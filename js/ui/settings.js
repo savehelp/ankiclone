@@ -19,6 +19,7 @@ import {
   formatBackupFilename,
 } from '../backup.js';
 import { esc, confirmDialog, showToast, formatRelativeDate, formatExactTimestamp } from './helpers.js';
+import { getBuildInfo, checkForAppUpdate } from '../updater.js';
 
 export async function renderSettingsView(container, ctx) {
   let settings = await getSettings();
@@ -108,6 +109,8 @@ export async function renderSettingsView(container, ctx) {
         </div>
         <div id="restore-status" style="margin-top:10px;"></div>
       </div>
+
+      ${renderVersionPanel()}
     `;
 
     drawLadderRows();
@@ -263,6 +266,48 @@ export async function renderSettingsView(container, ctx) {
       ctx.applyTheme(theme);
       showToast('Preferences saved.', 'success');
     });
+
+    // Manual update check
+    const checkBtn = container.querySelector('#check-update-btn');
+    const updateStatusEl = container.querySelector('#update-status-text');
+    if (checkBtn && updateStatusEl) {
+      checkBtn.addEventListener('click', async () => {
+        checkBtn.disabled = true;
+        updateStatusEl.textContent = 'Checking for updates…';
+        try {
+          const res = await checkForAppUpdate({ force: true, silent: false });
+          updateStatusEl.textContent = res.message;
+        } catch (err) {
+          updateStatusEl.textContent = `Check failed: ${err.message}`;
+        } finally {
+          checkBtn.disabled = false;
+        }
+      });
+    }
+  }
+
+  function renderVersionPanel() {
+    const info = getBuildInfo();
+    const commitBadge = info.commitUrl
+      ? `<a href="${esc(info.commitUrl)}" target="_blank" rel="noopener" class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace; text-decoration:none;"><code>${esc(info.commit)}</code></a>`
+      : `<span class="badge" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"><code>${esc(info.commit)}</code></span>`;
+    const builtLine = info.builtAt ? ` · Built ${esc(formatExactTimestamp(info.builtAt))}` : '';
+    return `
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">App Version &amp; Updates</h2>
+          ${commitBadge}
+        </div>
+        <p class="small muted" style="margin-top:0;">
+          Running commit <code>${esc(info.commit)}</code>${builtLine}.<br>
+          Automatically checks for new updates whenever you open or return to the app. Updates never touch your local decks or progress.
+        </p>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm" id="check-update-btn">Check for Update</button>
+          <span class="small muted" id="update-status-text"></span>
+        </div>
+      </div>
+    `;
   }
 
   function syncDraftFromInputs() {

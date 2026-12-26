@@ -5,6 +5,7 @@ import { renderCardsView } from './ui/cards.js';
 import { renderImportView } from './ui/importView.js';
 import { renderSettingsView } from './ui/settings.js';
 import { showToast } from './ui/helpers.js';
+import { initAutoUpdater } from './updater.js';
 
 const mainEl = document.getElementById('app-main');
 const navTabs = document.querySelectorAll('.nav-tab');
@@ -66,12 +67,10 @@ async function init() {
       navigator.storage.persist().catch(() => {});
     }
 
-    // Register service worker for offline use (relative path for subpath hosting)
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('./sw.js', { scope: './' }).catch((err) => {
-        console.warn('Service worker registration failed:', err);
-      });
-    }
+    // Register service worker and auto-check for new commits on open / resume
+    initAutoUpdater({
+      onUpdating: (commit) => showToast(`Updating to ${commit}…`, 'info', 2500),
+    });
 
     navTabs.forEach((tab) => {
       tab.addEventListener('click', () => navigate(tab.dataset.view));

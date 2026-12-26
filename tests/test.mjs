@@ -36,6 +36,7 @@ import {
 
 import { convertApkgBuffer } from '../tools/convert_apkg.mjs';
 import { guessAnkiFields } from '../js/ankiFields.js';
+import { isNewerBuildAvailable } from '../js/updater.js';
 
 // ─── 1. Duration Parsing & Formatting ────────────────────────────────────────
 
@@ -517,4 +518,16 @@ test('convertApkgBuffer automatically skips numeric ID field 0 when front/back o
   assert.equal(res.cards[0].back, 'the time');
   assert.equal(res.cards[1].front, 'el agua');
   assert.equal(res.cards[1].back, 'the water');
+});
+
+// ─── 8. Auto-Updater Version Comparison ──────────────────────────────────────
+
+test('isNewerBuildAvailable compares real commit hashes and ignores local/empty values', () => {
+  assert.equal(isNewerBuildAvailable('abc1234', 'abc1234'), false);
+  assert.equal(isNewerBuildAvailable('abc1234', 'def5678'), true);
+  assert.equal(isNewerBuildAvailable('local', 'def5678'), false);
+  assert.equal(isNewerBuildAvailable('abc1234', 'local'), false);
+  assert.equal(isNewerBuildAvailable('', 'def5678'), false);
+  assert.equal(isNewerBuildAvailable(null, 'def5678'), false);
+  assert.equal(isNewerBuildAvailable('abc1234', undefined), false);
 });

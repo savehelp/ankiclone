@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ankiclone-v3';
+const CACHE_NAME = 'ankiclone-v4';
 
 // Core PWA assets only (all relative paths for GitHub Pages subpath hosting).
 // converter.html and CDN scripts are intentionally excluded so core offline install stays minimal.
@@ -8,6 +8,8 @@ const CORE_ASSETS = [
   './manifest.webmanifest',
   './css/styles.css',
   './js/app.js',
+  './js/buildInfo.js',
+  './js/updater.js',
   './js/scheduler.js',
   './js/db.js',
   './js/backup.js',
@@ -26,8 +28,26 @@ const CORE_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS)).then(() => self.skipWaiting())
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        Promise.all(
+          CORE_ASSETS.map((url) =>
+            fetch(new Request(url, { cache: 'reload' })).then((res) => {
+              if (!res.ok) throw new Error(`Failed to cache ${url}: ${res.status}`);
+              return cache.put(url, res);
+            })
+          )
+        )
+      )
+      .then(() => self.skipWaiting())
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -47,8 +67,9 @@ self.addEventListener('fetch', (event) => {
   // Do not intercept cross-origin requests (e.g. converter CDN libs)
   if (url.origin !== self.location.origin) return;
 
-  // Keep converter.html network-first / uncached by core PWA
+  // Keep converter.html and version.json network-only / uncached by core PWA
   if (
+    url.pathname.endsWith('/version.json') ||
     url.pathname.endsWith('/converter.html') ||
     url.pathname.endsWith('/js/converter.js') ||
     url.pathname.endsWith('/js/ankiFields.js')

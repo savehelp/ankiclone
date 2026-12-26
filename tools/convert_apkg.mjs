@@ -24,6 +24,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_INTERVALS_MS, mapDaysToStage } from '../js/scheduler.js';
 import { buildBackupPayload, serializeTsv } from '../js/backup.js';
 import { cleanAnkiHtml } from '../js/importer.js';
+import { guessAnkiFields } from '../js/ankiFields.js';
 
 /**
  * Minimal ZIP reader supporting Store (method 0) and Deflate (method 8).
@@ -85,8 +86,8 @@ export function parseZipEntries(buffer) {
 
 export function convertApkgBuffer(apkgBuffer, options = {}) {
   const {
-    frontIdx = 0,
-    backIdx = 1,
+    frontIdx: explicitFrontIdx = null,
+    backIdx: explicitBackIdx = null,
     deckName: overrideDeckName = null,
     mapIntervals = false,
     keepHtml = false,
@@ -149,6 +150,41 @@ export function convertApkgBuffer(apkgBuffer, options = {}) {
     }
 
     const noteRows = db.prepare('SELECT id, flds FROM notes').all();
+    const parsedNotes = noteRows.map((n) => ({
+      id: n.id,
+      fields: String(n.flds ?? '').split('\x1f'),
+    }));
+
+    let frontIdx = explicitFrontIdx;
+    let backIdx = explicitBackIdx;
+
+    if (frontIdx === null || frontIdx === undefined || backIdx === null || backIdx === undefined) {
+      let fieldNames = [];
+      let templates = [];
+      try {
+        const colModelsRow = db.prepare('SELECT models FROM col LIMIT 1').get();
+        if (colModelsRow && colModelsRow.models) {
+          const modelsObj = JSON.parse(colModelsRow.models);
+          const firstModel = Object.values(modelsObj)[0];
+          if (firstModel) {
+            fieldNames = Array.isArray(firstModel.flds) ? firstModel.flds.map((f) => f.name) : [];
+            templates = Array.isArray(firstModel.tmpls) ? firstModel.tmpls : [];
+          }
+        }
+      } catch {
+        // models column optional in simplified test DBs
+      }
+
+      const maxFields = parsedNotes.reduce((m, n) => Math.max(m, n.fields.length), 2);
+      if (fieldNames.length < maxFields) {
+        fieldNames = Array.from({ length: maxFields }, (_, i) => fieldNames[i] || `Field ${i + 1}`);
+      }
+
+      const guessed = guessAnkiFields(parsedNotes, fieldNames, templates, keepHtml ? (s) => String(s ?? '') : cleanAnkiHtml);
+      frontIdx = frontIdx ?? guessed.frontIdx;
+      backIdx = backIdx ?? guessed.backIdx;
+    }
+
     const deckId = `deck_anki_${now.toString(36)}`;
     const deck = {
       id: deckId,
@@ -162,11 +198,10 @@ export function convertApkgBuffer(apkgBuffer, options = {}) {
     };
 
     const cards = [];
-    for (let i = 0; i < noteRows.length; i++) {
-      const n = noteRows[i];
-      const fields = String(n.flds ?? '').split('\x1f');
-      const rawFront = fields[frontIdx] ?? '';
-      const rawBack = fields[backIdx] ?? '';
+    for (let i = 0; i < parsedNotes.length; i++) {
+      const n = parsedNotes[i];
+      const rawFront = n.fields[frontIdx] ?? '';
+      const rawBack = n.fields[backIdx] ?? '';
       const front = (keepHtml ? rawFront : cleanAnkiHtml(rawFront)).trim();
       const back = (keepHtml ? rawBack : cleanAnkiHtml(rawBack)).trim();
       if (!front && !back) continue;
@@ -229,8 +264,8 @@ function parseArgs(argv) {
     input: null,
     out: null,
     format: 'json',
-    frontIdx: 0,
-    backIdx: 1,
+    frontIdx: null,
+    backIdx: null,
     deckName: null,
     mapIntervals: false,
     keepHtml: false,

@@ -35,6 +35,7 @@ import {
 } from '../js/importer.js';
 
 import { convertApkgBuffer } from '../tools/convert_apkg.mjs';
+import { guessAnkiFields } from '../js/ankiFields.js';
 
 // ─── 1. Duration Parsing & Formatting ────────────────────────────────────────
 
@@ -438,4 +439,82 @@ test('convertApkgBuffer converts classic collection.anki21 .apkg cleanly', () =>
 
   const check = validateBackup(res.payload);
   assert.equal(check.ok, true);
+});
+
+// ─── 7. Smart Anki Field Auto-Detection ──────────────────────────────────────
+
+test('guessAnkiFields skips ID/numeric/constant/media columns using templates and heuristics', () => {
+  // Case A: classic template mapping skips ID column 0
+  const spanishNotesWithTemplate = [
+    { fields: ['4338238145', 'el tiempo', 'the time'] },
+    { fields: ['4338238145', 'el agua', 'the water'] },
+    { fields: ['4338238145', 'la casa', 'the house'] },
+  ];
+  const tplResult = guessAnkiFields(
+    spanishNotesWithTemplate,
+    ['ID', 'Spanish', 'English'],
+    [{ qfmt: '{{Spanish}}', afmt: '{{FrontSide}}<hr id=answer>{{hint:English}}' }],
+    cleanAnkiHtml
+  );
+  assert.deepEqual(tplResult, { frontIdx: 1, backIdx: 2 });
+
+  // Case B: template-less (.anki21b) heuristic skips constant ID & media-only fields
+  const spanishNoTemplate = [
+    { fields: ['4338238145', 'el tiempo', 'the time', '[sound:a.mp3]'] },
+    { fields: ['4338238145', 'el agua', 'the water', '[sound:b.mp3]'] },
+    { fields: ['4338238145', 'la casa', 'the house', '[sound:c.mp3]'] },
+  ];
+  const heurResult = guessAnkiFields(
+    spanishNoTemplate,
+    ['Field 1', 'Field 2', 'Field 3', 'Field 4'],
+    [],
+    cleanAnkiHtml
+  );
+  assert.deepEqual(heurResult, { frontIdx: 1, backIdx: 2 });
+
+  // Case C: standard 2-field deck
+  const basicNotes = [
+    { fields: ['犬', 'dog'] },
+    { fields: ['猫', 'cat'] },
+  ];
+  const basicResult = guessAnkiFields(basicNotes, ['Front', 'Back'], [], cleanAnkiHtml);
+  assert.deepEqual(basicResult, { frontIdx: 0, backIdx: 1 });
+});
+
+test('convertApkgBuffer automatically skips numeric ID field 0 when front/back omitted', () => {
+  const tmpDb = path.join(os.tmpdir(), `ankiclone-autodetect-${process.pid}-${Date.now()}.sqlite`);
+  const db = new DatabaseSync(tmpDb);
+  db.exec(`
+    CREATE TABLE col (decks TEXT, models TEXT);
+    CREATE TABLE notes (id INTEGER PRIMARY KEY, flds TEXT);
+    CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER, ivl INTEGER, type INTEGER);
+  `);
+  db.prepare('INSERT INTO col (decks, models) VALUES (?, ?)').run(
+    JSON.stringify({ '1': { name: 'Default' }, '7': { name: 'SpanishDict 5000' } }),
+    JSON.stringify({
+      '100': {
+        name: 'SpanishDict',
+        flds: [{ name: 'ID' }, { name: 'Spanish' }, { name: 'English' }],
+        tmpls: [{ qfmt: '{{Spanish}}', afmt: '{{FrontSide}}<hr>{{English}}' }],
+      },
+    })
+  );
+  db.prepare('INSERT INTO notes (id, flds) VALUES (?, ?)').run(1, '4338238145\x1fel tiempo\x1fthe time');
+  db.prepare('INSERT INTO notes (id, flds) VALUES (?, ?)').run(2, '4338238145\x1fel agua\x1fthe water');
+  db.prepare('INSERT INTO notes (id, flds) VALUES (?, ?)').run(3, '4338238145\x1fla casa\x1fthe house');
+  db.prepare('INSERT INTO cards (id, nid, ivl, type) VALUES (?, ?, ?, ?)').run(11, 1, 0, 0);
+  db.prepare('INSERT INTO cards (id, nid, ivl, type) VALUES (?, ?, ?, ?)').run(12, 2, 0, 0);
+  db.prepare('INSERT INTO cards (id, nid, ivl, type) VALUES (?, ?, ?, ?)').run(13, 3, 0, 0);
+  db.close();
+
+  const dbBytes = fs.readFileSync(tmpDb);
+  fs.unlinkSync(tmpDb);
+
+  const apkg = makeSimpleZip([{ name: 'collection.anki21', data: dbBytes }]);
+  const res = convertApkgBuffer(apkg);
+  assert.equal(res.cards.length, 3);
+  assert.equal(res.cards[0].front, 'el tiempo');
+  assert.equal(res.cards[0].back, 'the time');
+  assert.equal(res.cards[1].front, 'el agua');
+  assert.equal(res.cards[1].back, 'the water');
 });

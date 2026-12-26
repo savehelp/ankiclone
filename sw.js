@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ankiclone-v2';
+const CACHE_NAME = 'ankiclone-v3';
 
 // Core PWA assets only (all relative paths for GitHub Pages subpath hosting).
 // converter.html and CDN scripts are intentionally excluded so core offline install stays minimal.
@@ -48,7 +48,11 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   // Keep converter.html network-first / uncached by core PWA
-  if (url.pathname.endsWith('/converter.html') || url.pathname.endsWith('/js/converter.js')) {
+  if (
+    url.pathname.endsWith('/converter.html') ||
+    url.pathname.endsWith('/js/converter.js') ||
+    url.pathname.endsWith('/js/ankiFields.js')
+  ) {
     return;
   }
 

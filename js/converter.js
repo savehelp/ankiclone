@@ -2,6 +2,7 @@ import { DEFAULT_INTERVALS_MS, mapDaysToStage, parseDuration, formatDuration, va
 import { buildBackupPayload, serializeTsv, deliverFile } from './backup.js';
 import { cleanAnkiHtml } from './importer.js';
 import { openDB, getSettings, createDeck, bulkPutCards, generateId } from './db.js';
+import { guessAnkiFields, getFieldSamples } from './ankiFields.js';
 import { esc, showToast, sanitizeFilename } from './ui/helpers.js';
 
 const CDN = {
@@ -66,6 +67,7 @@ function parseAnki21ModelsAndDecks(db) {
           models.set(String(id), {
             name: m.name || `Note Type ${id}`,
             fields: Array.isArray(m.flds) ? m.flds.map((f) => f.name) : [],
+            tmpls: Array.isArray(m.tmpls) ? m.tmpls : [],
           });
         }
       }
@@ -185,10 +187,11 @@ function readAnkiDatabase(db, fallbackDeckName) {
     fieldNames,
     deckNames: deckNames.length > 0 ? deckNames : [fallbackDeckName],
     modelName: topModel?.name || 'Anki Note',
+    templates: topModel?.tmpls || [],
   };
 }
 
-function buildConvertedDeck({ notes, frontIdx, backIdx, cleanHtml, mapIntervals, intervals, deckName }) {
+function buildConvertedDeck({ notes, frontIdx, backIdx, extraBackIdx = -1, cleanHtml, mapIntervals, intervals, deckName }) {
   const now = Date.now();
   const deckId = `deck_anki_${now.toString(36)}`;
   const deck = {
@@ -208,7 +211,14 @@ function buildConvertedDeck({ notes, frontIdx, backIdx, cleanHtml, mapIntervals,
     const rawFront = n.fields[frontIdx] ?? '';
     const rawBack = n.fields[backIdx] ?? '';
     const front = (cleanHtml ? cleanAnkiHtml(rawFront) : rawFront).trim();
-    const back = (cleanHtml ? cleanAnkiHtml(rawBack) : rawBack).trim();
+    let back = (cleanHtml ? cleanAnkiHtml(rawBack) : rawBack).trim();
+    if (extraBackIdx >= 0 && extraBackIdx !== frontIdx && extraBackIdx !== backIdx) {
+      const rawExtra = n.fields[extraBackIdx] ?? '';
+      const extra = (cleanHtml ? cleanAnkiHtml(rawExtra) : rawExtra).trim();
+      if (extra) {
+        back = back ? `${back}\n\n${extra}` : extra;
+      }
+    }
     if (!front && !back) continue;
 
     let status = 'new';
@@ -330,8 +340,15 @@ function initUI() {
 
   function renderOptions() {
     const m = loadedModel;
+    const auto = guessAnkiFields(m.notes, m.fieldNames, m.templates, cleanAnkiHtml);
+    const samples = getFieldSamples(m.notes, m.fieldNames.length, cleanAnkiHtml);
+
     const fieldOpts = m.fieldNames
-      .map((f, idx) => `<option value="${idx}">${esc(f)} (field ${idx + 1})</option>`)
+      .map((f, idx) => {
+        const sample = samples[idx];
+        const sampleText = sample ? ` — "${sample}"` : ' — (empty/media)';
+        return `<option value="${idx}">${esc(`${f} (field ${idx + 1})${sampleText}`)}</option>`;
+      })
       .join('');
     const defaultDeckName =
       m.deckNames.length === 1 ? m.deckNames[0] : m.fallbackDeckName;
@@ -356,6 +373,13 @@ function initUI() {
           <select id="conv-back" class="select">${fieldOpts}</select>
         </div>
       </div>
+      <div class="field">
+        <label for="conv-extra-back">Extra back field (optional)</label>
+        <select id="conv-extra-back" class="select">
+          <option value="-1">None</option>
+          ${fieldOpts}
+        </select>
+      </div>
       <label class="checkbox-row">
         <input type="checkbox" id="conv-clean-html" checked>
         <span>Clean HTML tags &amp; remove <code>[sound:…]</code> markers</span>
@@ -368,18 +392,20 @@ function initUI() {
         <label for="conv-ladder-str">Target interval ladder (comma-separated, used if mapping intervals)</label>
         <input id="conv-ladder-str" class="input" type="text" value="${userIntervals.map(formatDuration).join(', ')}">
       </div>
-      <div class="btn-row" style="margin-top:12px;">
-        <button type="button" class="btn btn-primary" id="direct-import-btn">Import Directly Into App</button>
-        <button type="button" class="btn" id="download-json-btn">Download AnkiClone JSON</button>
-        <button type="button" class="btn" id="download-tsv-btn">Download UTF-8 TSV</button>
+      <div id="inline-preview-wrap" style="margin-top:14px;"></div>
+      <div class="btn-row" style="margin-top:14px;">
+        <button type="button" class="btn btn-primary" id="direct-import-btn">Add Deck to AnkiClone</button>
+        <button type="button" class="btn" id="download-json-btn">Save Portable Deck (.json)</button>
+        <button type="button" class="btn" id="download-tsv-btn">Save Vocabulary Only (.tsv)</button>
       </div>
       <div id="direct-import-status" style="margin-top:10px;"></div>
     `;
 
     const frontSel = optionsPanel.querySelector('#conv-front');
     const backSel = optionsPanel.querySelector('#conv-back');
-    frontSel.value = '0';
-    backSel.value = m.fieldNames.length >= 2 ? '1' : '0';
+    const extraBackSel = optionsPanel.querySelector('#conv-extra-back');
+    frontSel.value = String(auto.frontIdx);
+    backSel.value = String(auto.backIdx);
 
     const getParams = () => {
       const ladderStr = optionsPanel.querySelector('#conv-ladder-str').value;
@@ -394,6 +420,7 @@ function initUI() {
         deckName: optionsPanel.querySelector('#conv-deck-name').value.trim() || m.fallbackDeckName,
         frontIdx: Number(frontSel.value),
         backIdx: Number(backSel.value),
+        extraBackIdx: Number(extraBackSel.value),
         cleanHtml: optionsPanel.querySelector('#conv-clean-html').checked,
         mapIntervals: optionsPanel.querySelector('#conv-map-ivl').checked,
         intervals,
@@ -404,10 +431,11 @@ function initUI() {
       const p = getParams();
       const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
       const sample = cards.slice(0, 10);
-      previewPanel.classList.remove('hidden');
-      previewPanel.innerHTML = `
-        <div class="panel-header">
-          <h2 class="panel-title">3. Preview</h2>
+      const previewWrap = optionsPanel.querySelector('#inline-preview-wrap');
+      previewPanel.classList.add('hidden');
+      previewWrap.innerHTML = `
+        <div class="panel-header" style="margin-bottom:6px;">
+          <h3 class="panel-title" style="font-size:0.95rem;">3. Preview Cards</h3>
           <span class="small muted">First ${sample.length} of ${cards.length.toLocaleString()} cards</span>
         </div>
         <div class="table-wrap">
@@ -431,7 +459,7 @@ function initUI() {
       `;
     };
 
-    ['#conv-deck-name', '#conv-front', '#conv-back', '#conv-clean-html', '#conv-map-ivl', '#conv-ladder-str'].forEach(
+    ['#conv-deck-name', '#conv-front', '#conv-back', '#conv-extra-back', '#conv-clean-html', '#conv-map-ivl', '#conv-ladder-str'].forEach(
       (sel) => optionsPanel.querySelector(sel).addEventListener('input', updatePreview)
     );
     optionsPanel.querySelectorAll('select, input[type="checkbox"]').forEach((el) =>
@@ -442,7 +470,7 @@ function initUI() {
       const btn = e.currentTarget;
       const statusBox = optionsPanel.querySelector('#direct-import-status');
       btn.disabled = true;
-      btn.textContent = 'Importing…';
+      btn.textContent = 'Adding…';
       statusBox.innerHTML = '';
       try {
         const p = getParams();
@@ -458,7 +486,7 @@ function initUI() {
         showToast(`Imported ${readyCards.length.toLocaleString()} cards into "${createdDeck.name}".`, 'success', 3500);
         statusBox.innerHTML = `
           <div class="banner banner-success" style="margin:0;">
-            <span>Imported <strong>${readyCards.length.toLocaleString()}</strong> cards into <strong>${esc(createdDeck.name)}</strong>!</span>
+            <span>Added <strong>${readyCards.length.toLocaleString()}</strong> cards to <strong>${esc(createdDeck.name)}</strong>!</span>
             <a href="./index.html" class="btn btn-primary btn-sm">Open App</a>
           </div>
         `;
@@ -467,7 +495,7 @@ function initUI() {
         showToast(`Import failed: ${err.message}`, 'error', 4000);
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Import Directly Into App';
+        btn.textContent = 'Add Deck to AnkiClone';
       }
     });
 

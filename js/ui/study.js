@@ -382,13 +382,13 @@ export async function renderStudyView(container, ctx, deckId) {
     container.innerHTML = `
       ${topbar}
       <div class="flashcard-stage">
-        <div class="flashcard ${!revealed ? 'tappable' : ''}" id="flashcard-surface">
+        <div class="flashcard" id="flashcard-surface">
           <div class="flashcard-pill">${esc(pillText)}</div>
           ${renderCardSideHtml(questionText, true)}
           ${
             revealed
               ? `<div class="flashcard-divider"></div>${renderCardSideHtml(answerText, false)}`
-              : `<div class="flashcard-hint">Tap card to reveal answer</div>`
+              : ''
           }
         </div>
       </div>
@@ -406,12 +406,6 @@ export async function renderStudyView(container, ctx, deckId) {
         draw();
       };
       container.querySelector('#show-answer-btn').addEventListener('click', reveal);
-      container.querySelector('#flashcard-surface').addEventListener('click', () => {
-        // Don't hijack text selection
-        const sel = window.getSelection();
-        if (sel && sel.toString().length > 0) return;
-        reveal();
-      });
     } else {
       container.querySelectorAll('.rate-btn').forEach((btn) => {
         btn.addEventListener('click', () => {

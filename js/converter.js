@@ -1,0 +1,447 @@
+import { DEFAULT_INTERVALS_MS, mapDaysToStage, parseDuration, formatDuration, validateIntervals } from './scheduler.js';
+import { buildBackupPayload, serializeTsv, deliverFile } from './backup.js';
+import { cleanAnkiHtml } from './importer.js';
+import { esc, showToast, sanitizeFilename } from './ui/helpers.js';
+
+const CDN = {
+  fflate: 'https://cdn.jsdelivr.net/npm/fflate@0.8.2/+esm',
+  fzstd: 'https://cdn.jsdelivr.net/npm/fzstd@0.1.1/+esm',
+  sqlJsScript: 'https://cdn.jsdelivr.net/npm/sql.js@1.12.0/dist/sql-wasm.js',
+  sqlJsLocate: (file) => `https://cdn.jsdelivr.net/npm/sql.js@1.12.0/dist/${file}`,
+};
+
+let cachedLibs = null;
+let loadedModel = null;
+
+function loadScriptOnce(src) {
+  return new Promise((resolve, reject) => {
+    if (document.querySelector(`script[src="${src}"]`)) {
+      resolve();
+      return;
+    }
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error(`Failed to load ${src}`));
+    document.head.appendChild(s);
+  });
+}
+
+async function ensureLibraries(setStatus) {
+  if (cachedLibs) return cachedLibs;
+  setStatus('Loading ZIP, Zstd, and SQLite libraries from CDN (first time only)…');
+  try {
+    const [fflate, fzstd] = await Promise.all([
+      import(CDN.fflate),
+      import(CDN.fzstd),
+      loadScriptOnce(CDN.sqlJsScript),
+    ]);
+    if (typeof window.initSqlJs !== 'function') {
+      throw new Error('sql.js did not initialize properly.');
+    }
+    const SQL = await window.initSqlJs({ locateFile: CDN.sqlJsLocate });
+    cachedLibs = { fflate, fzstd, SQL };
+    return cachedLibs;
+  } catch (err) {
+    throw new Error(
+      `Could not load converter libraries (requires internet connection once). ${err.message}`
+    );
+  }
+}
+
+function parseAnki21ModelsAndDecks(db) {
+  const models = new Map();
+  const decks = new Map();
+
+  // Classic Anki JSON blobs in col table
+  try {
+    const colRes = db.exec('SELECT models, decks FROM col LIMIT 1');
+    if (colRes.length > 0 && colRes[0].values.length > 0) {
+      const [modelsJson, decksJson] = colRes[0].values[0];
+      if (modelsJson) {
+        const parsedModels = JSON.parse(modelsJson);
+        for (const [id, m] of Object.entries(parsedModels)) {
+          models.set(String(id), {
+            name: m.name || `Note Type ${id}`,
+            fields: Array.isArray(m.flds) ? m.flds.map((f) => f.name) : [],
+          });
+        }
+      }
+      if (decksJson) {
+        const parsedDecks = JSON.parse(decksJson);
+        for (const [id, d] of Object.entries(parsedDecks)) {
+          decks.set(String(id), d.name || `Deck ${id}`);
+        }
+      }
+    }
+  } catch {
+    // Newer schema stores decks/notetypes in normalized tables
+  }
+
+  // Fallback for newer Anki schemas (decks / notetypes / fields tables)
+  if (decks.size === 0) {
+    try {
+      const res = db.exec('SELECT id, name FROM decks');
+      if (res.length > 0) {
+        for (const [id, name] of res[0].values) {
+          decks.set(String(id), String(name || `Deck ${id}`).replace(/\x1f/g, '::'));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (models.size === 0) {
+    try {
+      const ntRes = db.exec('SELECT id, name FROM notetypes');
+      if (ntRes.length > 0) {
+        for (const [id, name] of ntRes[0].values) {
+          models.set(String(id), { name: String(name || `Note Type ${id}`), fields: [] });
+        }
+      }
+      const fRes = db.exec('SELECT ntid, ord, name FROM fields ORDER BY ntid, ord');
+      if (fRes.length > 0) {
+        for (const [ntid, _ord, name] of fRes[0].values) {
+          const entry = models.get(String(ntid));
+          if (entry) entry.fields.push(String(name));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { models, decks };
+}
+
+function readAnkiDatabase(db, fallbackDeckName) {
+  const { models, decks } = parseAnki21ModelsAndDecks(db);
+
+  // Map note id -> best card scheduling record (highest interval / type)
+  const cardByNote = new Map();
+  try {
+    const cRes = db.exec('SELECT nid, did, type, ivl FROM cards');
+    if (cRes.length > 0) {
+      for (const [nid, did, type, ivl] of cRes[0].values) {
+        const key = String(nid);
+        const existing = cardByNote.get(key);
+        const candidate = { did: String(did), type: Number(type) || 0, ivl: Number(ivl) || 0 };
+        if (!existing || candidate.ivl > existing.ivl) {
+          cardByNote.set(key, candidate);
+        }
+      }
+    }
+  } catch {
+    // ignore if missing
+  }
+
+  const notesRes = db.exec('SELECT id, mid, flds FROM notes');
+  const notes = [];
+  let maxFields = 0;
+
+  if (notesRes.length > 0) {
+    for (const [id, mid, flds] of notesRes[0].values) {
+      const fields = String(flds ?? '').split('\x1f');
+      if (fields.length > maxFields) maxFields = fields.length;
+      const cardInfo = cardByNote.get(String(id)) || { did: null, type: 0, ivl: 0 };
+      const deckName =
+        (cardInfo.did && decks.get(cardInfo.did)) ||
+        [...decks.values()].find((n) => n !== 'Default') ||
+        fallbackDeckName;
+      notes.push({
+        id: String(id),
+        mid: String(mid),
+        fields,
+        deckName,
+        type: cardInfo.type,
+        ivl: cardInfo.ivl,
+      });
+    }
+  }
+
+  // Pick sample field names from the most common note type
+  const midCounts = new Map();
+  for (const n of notes) midCounts.set(n.mid, (midCounts.get(n.mid) ?? 0) + 1);
+  let topMid = null;
+  let topCount = -1;
+  for (const [mid, cnt] of midCounts) {
+    if (cnt > topCount) {
+      topCount = cnt;
+      topMid = mid;
+    }
+  }
+  const topModel = topMid ? models.get(topMid) : null;
+  const fieldNames = Array.from({ length: Math.max(2, maxFields) }, (_, i) => {
+    return topModel?.fields?.[i] || `Field ${i + 1}`;
+  });
+
+  const deckNames = [...new Set(notes.map((n) => n.deckName))].filter(Boolean);
+
+  return {
+    notes,
+    fieldNames,
+    deckNames: deckNames.length > 0 ? deckNames : [fallbackDeckName],
+    modelName: topModel?.name || 'Anki Note',
+  };
+}
+
+function buildConvertedDeck({ notes, frontIdx, backIdx, cleanHtml, mapIntervals, intervals, deckName }) {
+  const now = Date.now();
+  const deckId = `deck_anki_${now.toString(36)}`;
+  const deck = {
+    id: deckId,
+    name: deckName,
+    description: 'Converted from Anki .apkg',
+    dailyNewLimit: null,
+    newIntroducedDate: null,
+    newIntroducedCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const cards = [];
+  for (let i = 0; i < notes.length; i++) {
+    const n = notes[i];
+    const rawFront = n.fields[frontIdx] ?? '';
+    const rawBack = n.fields[backIdx] ?? '';
+    const front = (cleanHtml ? cleanAnkiHtml(rawFront) : rawFront).trim();
+    const back = (cleanHtml ? cleanAnkiHtml(rawBack) : rawBack).trim();
+    if (!front && !back) continue;
+
+    let status = 'new';
+    let stage = 0;
+    let dueAt = null;
+    if (mapIntervals && n.ivl > 0) {
+      stage = mapDaysToStage(n.ivl, intervals);
+      status = 'learning';
+      dueAt = now + intervals[stage];
+    }
+
+    cards.push({
+      id: `card_anki_${n.id}`,
+      deckId,
+      front,
+      back,
+      status,
+      stage,
+      dueAt,
+      reps: status === 'learning' ? 1 : 0,
+      lapses: 0,
+      lastReviewedAt: null,
+      createdAt: now + i,
+      updatedAt: now,
+    });
+  }
+
+  return { deck, cards };
+}
+
+function initUI() {
+  const fileInput = document.getElementById('apkg-file-input');
+  const filenameEl = document.getElementById('apkg-filename');
+  const statusEl = document.getElementById('converter-status');
+  const optionsPanel = document.getElementById('converter-options');
+  const previewPanel = document.getElementById('converter-preview');
+
+  const setStatus = (msg, isError = false) => {
+    statusEl.textContent = msg;
+    statusEl.style.color = isError ? 'var(--danger)' : 'var(--text-muted)';
+  };
+
+  document.getElementById('pick-apkg-btn').addEventListener('click', () => fileInput.click());
+
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    filenameEl.textContent = file.name;
+    optionsPanel.classList.add('hidden');
+    previewPanel.classList.add('hidden');
+
+    try {
+      const { fflate, fzstd, SQL } = await ensureLibraries(setStatus);
+      setStatus('Reading archive…');
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const entries = fflate.unzipSync(buf);
+
+      let dbBytes = null;
+      let dbEntryName = null;
+      if (entries['collection.anki21b']) {
+        setStatus('Decompressing collection.anki21b (Zstd)…');
+        dbBytes = fzstd.decompress(entries['collection.anki21b']);
+        dbEntryName = 'collection.anki21b';
+      } else if (entries['collection.anki21']) {
+        dbBytes = entries['collection.anki21'];
+        dbEntryName = 'collection.anki21';
+      } else if (entries['collection.anki2']) {
+        dbBytes = entries['collection.anki2'];
+        dbEntryName = 'collection.anki2';
+      } else {
+        throw new Error('No Anki collection database found inside .apkg (expected collection.anki21b, .anki21, or .anki2).');
+      }
+
+      setStatus(`Parsing ${dbEntryName}…`);
+      const db = new SQL.Database(dbBytes);
+      const fallbackDeckName = file.name.replace(/\.apkg$/i, '') || 'Imported Anki Deck';
+      loadedModel = {
+        ...readAnkiDatabase(db, fallbackDeckName),
+        dbEntryName,
+        fallbackDeckName,
+      };
+      db.close();
+
+      if (loadedModel.notes.length === 0) {
+        throw new Error('No notes found in this .apkg file.');
+      }
+
+      setStatus(`Loaded ${loadedModel.notes.length.toLocaleString()} note(s) from ${dbEntryName}.`);
+      renderOptions();
+    } catch (err) {
+      setStatus(err.message, true);
+      showToast(err.message, 'error', 4000);
+    }
+  });
+
+  function renderOptions() {
+    const m = loadedModel;
+    const fieldOpts = m.fieldNames
+      .map((f, idx) => `<option value="${idx}">${esc(f)} (field ${idx + 1})</option>`)
+      .join('');
+    const defaultDeckName =
+      m.deckNames.length === 1 ? m.deckNames[0] : m.fallbackDeckName;
+
+    optionsPanel.classList.remove('hidden');
+    optionsPanel.innerHTML = `
+      <div class="panel-header">
+        <h2 class="panel-title">2. Configure Conversion</h2>
+        <span class="badge">${m.notes.length.toLocaleString()} notes</span>
+      </div>
+      <div class="field">
+        <label for="conv-deck-name">Output deck name</label>
+        <input id="conv-deck-name" class="input" type="text" value="${esc(defaultDeckName)}">
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="conv-front">Front field</label>
+          <select id="conv-front" class="select">${fieldOpts}</select>
+        </div>
+        <div class="field">
+          <label for="conv-back">Back field</label>
+          <select id="conv-back" class="select">${fieldOpts}</select>
+        </div>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="conv-clean-html" checked>
+        <span>Clean HTML tags &amp; remove <code>[sound:…]</code> markers</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="conv-map-ivl">
+        <span>Map existing Anki review intervals onto ladder stages</span>
+      </label>
+      <div class="field" id="conv-ladder-wrap">
+        <label for="conv-ladder-str">Target interval ladder (comma-separated, used if mapping intervals)</label>
+        <input id="conv-ladder-str" class="input" type="text" value="${DEFAULT_INTERVALS_MS.map(formatDuration).join(', ')}">
+      </div>
+      <div class="btn-row" style="margin-top:12px;">
+        <button type="button" class="btn btn-primary" id="download-json-btn">Download AnkiClone JSON</button>
+        <button type="button" class="btn" id="download-tsv-btn">Download UTF-8 TSV</button>
+      </div>
+    `;
+
+    const frontSel = optionsPanel.querySelector('#conv-front');
+    const backSel = optionsPanel.querySelector('#conv-back');
+    frontSel.value = '0';
+    backSel.value = m.fieldNames.length >= 2 ? '1' : '0';
+
+    const getParams = () => {
+      const ladderStr = optionsPanel.querySelector('#conv-ladder-str').value;
+      const rawMs = ladderStr
+        .split(',')
+        .map((s) => parseDuration(s.trim()))
+        .filter((v) => v !== null);
+      const ivCheck = validateIntervals(rawMs.length > 0 ? rawMs : [...DEFAULT_INTERVALS_MS]);
+      const intervals = ivCheck.ok ? ivCheck.intervals : [...DEFAULT_INTERVALS_MS];
+
+      return {
+        deckName: optionsPanel.querySelector('#conv-deck-name').value.trim() || m.fallbackDeckName,
+        frontIdx: Number(frontSel.value),
+        backIdx: Number(backSel.value),
+        cleanHtml: optionsPanel.querySelector('#conv-clean-html').checked,
+        mapIntervals: optionsPanel.querySelector('#conv-map-ivl').checked,
+        intervals,
+      };
+    };
+
+    const updatePreview = () => {
+      const p = getParams();
+      const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
+      const sample = cards.slice(0, 10);
+      previewPanel.classList.remove('hidden');
+      previewPanel.innerHTML = `
+        <div class="panel-header">
+          <h2 class="panel-title">3. Preview</h2>
+          <span class="small muted">First ${sample.length} of ${cards.length.toLocaleString()} cards</span>
+        </div>
+        <div class="table-wrap">
+          <table class="preview-table">
+            <thead><tr><th>Front</th><th>Back</th><th>Status</th></tr></thead>
+            <tbody>
+              ${sample
+                .map(
+                  (c) => `
+                  <tr>
+                    <td>${esc(c.front)}</td>
+                    <td>${esc(c.back)}</td>
+                    <td>${c.status === 'new' ? 'New' : `Stage ${c.stage + 1} (${formatDuration(p.intervals[c.stage])})`}</td>
+                  </tr>
+                `
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    };
+
+    ['#conv-deck-name', '#conv-front', '#conv-back', '#conv-clean-html', '#conv-map-ivl', '#conv-ladder-str'].forEach(
+      (sel) => optionsPanel.querySelector(sel).addEventListener('input', updatePreview)
+    );
+    optionsPanel.querySelectorAll('select, input[type="checkbox"]').forEach((el) =>
+      el.addEventListener('change', updatePreview)
+    );
+
+    optionsPanel.querySelector('#download-json-btn').addEventListener('click', async () => {
+      const p = getParams();
+      const { deck, cards } = buildConvertedDeck({ notes: m.notes, ...p });
+      const payload = buildBackupPayload({
+        settings: {
+          intervals: p.intervals,
+          dailyNewLimit: 20,
+          theme: 'system',
+          lastBackupAt: null,
+          backupReminderDays: 14,
+        },
+        decks: [deck],
+        cards,
+        reviews: [],
+      });
+      const filename = `${sanitizeFilename(p.deckName)}.ankiclone.json`;
+      await deliverFile(JSON.stringify(payload, null, 2), filename, 'application/json');
+      showToast(`Exported ${cards.length.toLocaleString()} cards to JSON.`, 'success');
+    });
+
+    optionsPanel.querySelector('#download-tsv-btn').addEventListener('click', async () => {
+      const p = getParams();
+      const { cards } = buildConvertedDeck({ notes: m.notes, ...p });
+      const tsv = serializeTsv(cards);
+      const filename = `${sanitizeFilename(p.deckName)}.tsv`;
+      await deliverFile(tsv, filename, 'text/tab-separated-values;charset=utf-8');
+      showToast(`Exported ${cards.length.toLocaleString()} cards to TSV.`, 'success');
+    });
+
+    updatePreview();
+  }
+}
+
+initUI();

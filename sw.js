@@ -1,0 +1,74 @@
+const CACHE_NAME = 'ankiclone-v1';
+
+// Core PWA assets only (all relative paths for GitHub Pages subpath hosting).
+// converter.html and CDN scripts are intentionally excluded so core offline install stays minimal.
+const CORE_ASSETS = [
+  './',
+  './index.html',
+  './manifest.webmanifest',
+  './css/styles.css',
+  './js/app.js',
+  './js/scheduler.js',
+  './js/db.js',
+  './js/backup.js',
+  './js/importer.js',
+  './js/ui/helpers.js',
+  './js/ui/decks.js',
+  './js/ui/study.js',
+  './js/ui/cards.js',
+  './js/ui/importView.js',
+  './js/ui/settings.js',
+  './icons/icon.svg',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
+  './icons/apple-touch-icon.png',
+];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS)).then(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+
+  const url = new URL(req.url);
+  // Do not intercept cross-origin requests (e.g. converter CDN libs)
+  if (url.origin !== self.location.origin) return;
+
+  // Keep converter.html network-first / uncached by core PWA
+  if (url.pathname.endsWith('/converter.html') || url.pathname.endsWith('/js/converter.js')) {
+    return;
+  }
+
+  event.respondWith(
+    caches.match(req).then((cached) => {
+      if (cached) return cached;
+      return fetch(req)
+        .then((res) => {
+          if (res && res.ok && res.type === 'basic') {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => {
+          if (req.mode === 'navigate') {
+            return caches.match('./index.html');
+          }
+          return new Response('Offline', { status: 503, statusText: 'Offline' });
+        });
+    })
+  );
+});
